@@ -767,6 +767,31 @@ given LayerBlockApi with
     def operation: Operation = ref._operation
 end given
 
+given PrintfApi with
+  def op(
+    clock:         Value,
+    enable:        Value,
+    formatString:  String,
+    substitutions: Seq[Value],
+    location:      Location,
+    name:          String
+  )(
+    using Arena,
+    Context
+  ): Printf = Printf(
+    summon[OperationApi].operationCreate(
+      name = "firrtl.printf",
+      location = location,
+      operands = Seq(clock, enable) ++ substitutions,
+      namedAttributes = Seq(
+        summon[NamedAttributeApi].namedAttributeGet("formatString".identifierGet, formatString.stringAttrGet),
+        summon[NamedAttributeApi].namedAttributeGet("name".identifierGet, name.stringAttrGet)
+      )
+    )
+  )
+  extension (ref: Printf) def operation: Operation = ref._operation
+end given
+
 given RefDefineApi with
   inline def op(
     dest:        Value,

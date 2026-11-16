@@ -22,6 +22,19 @@ end LayerBlockApi
 class Match(val _operation: Operation)
 class MatchingConnect(val _operation: Operation)
 class Printf(val _operation: Operation)
+trait PrintfApi            extends HasOperation[Printf]:
+  def op(
+    clock:         Value,
+    enable:        Value,
+    formatString:  String,
+    substitutions: Seq[Value],
+    location:      Location,
+    name:          String = ""
+  )(
+    using Arena,
+    Context
+  ): Printf
+end PrintfApi
 class Propassign(val _operation: Operation)
 class RefDefine(val _operation: Operation)
 trait RefDefineApi         extends HasOperation[RefDefine]:

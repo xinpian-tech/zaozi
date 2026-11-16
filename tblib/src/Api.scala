@@ -5,6 +5,8 @@ package me.jiuyang.tblib
 import me.jiuyang.stdlib.ClockGenerator
 import me.jiuyang.tblib.macros.testbenchIOSelectDynamic
 import me.jiuyang.zaozi.{
+  ClockScope,
+  ConstructorApi,
   DVInterface,
   DpiArg,
   DpiCallResult,
@@ -19,11 +21,11 @@ import me.jiuyang.zaozi.{
   TypeImpl
 }
 import me.jiuyang.zaozi.default.{locate, given}
-import me.jiuyang.zaozi.reftpe.{Interface, ProbeInterface}
+import me.jiuyang.zaozi.reftpe.{Interface, ProbeInterface, Referable}
 import me.jiuyang.zaozi.valuetpe.{Connectable, Data}
 import me.jiuyang.tblib.default.TestbenchConnections
-import org.llvm.circt.scalalib.capi.dialect.firrtl.{FirrtlBundleField, given}
-import org.llvm.circt.scalalib.dialect.firrtl.operation.{OpenSubfieldApi, given}
+import org.llvm.circt.scalalib.capi.dialect.firrtl.{FirrtlBundleField, FirrtlEventControl, given}
+import org.llvm.circt.scalalib.dialect.firrtl.operation.{OpenSubfieldApi, PrintfApi, given}
 import org.llvm.mlir.scalalib.capi.ir.{Block, Context, Module, Type, Value, given}
 
 import java.lang.foreign.Arena
@@ -109,6 +111,41 @@ trait TestbenchGenerator[
   def probe(
     using current: ProbeInterface[P]
   ): ProbeInterface[P] = current
+
+  /** Print FIRRTL observation values on each rising edge of the observation clock. */
+  protected final def printf(
+    format: String,
+    values: Referable[?]*
+  )(
+    using Arena,
+    Context,
+    Block,
+    ClockScope
+  ): Unit =
+    val clock = summon[ClockScope]
+    require(clock.clockEdge == FirrtlEventControl.AtPosEdge, "printf requires a rising-edge ClockScope")
+    summon[PrintfApi]
+      .op(
+        clock = clock.clock.refer,
+        enable = summon[ConstructorApi].B(true).refer,
+        formatString = format,
+        substitutions = values.map(_.refer),
+        location = locate
+      )
+      .operation
+      .appendToBlock()
+
+  /** Print FIRRTL observation values followed by a newline. */
+  protected final def println(
+    format: String,
+    values: Referable[?]*
+  )(
+    using Arena,
+    Context,
+    Block,
+    ClockScope
+  ): Unit =
+    printf(format + "\n", values*)
 
   protected final def risingClock(
     using TestbenchContext[I]
@@ -227,6 +264,22 @@ trait TestbenchGenerator[
         .toMap
     )
 
+    given ClockScope = ClockScope.posedge(clock.io.clock)
+    observe(parameter)
+
+  /** Runs after the default FIRRTL wiring and before lowering. Override this to observe DUT Probes. */
+  def observe(
+    parameter: PARAM
+  )(
+    using Arena,
+    Context,
+    Block,
+    ProbeInterface[P],
+    L,
+    ClockScope,
+    InstanceContext
+  ): Unit = ()
+
   /** Drives all non-clock DUT inputs using a DPI step inferred from the lowered IR. */
   protected final def step(
   )(
@@ -238,12 +291,14 @@ trait TestbenchGenerator[
   ): Unit =
     summon[TestbenchGeneratorApi].step(summon[TestbenchContext[I]])()
 
-  def simulation(parameter: PARAM): (
-    Arena,
+  def simulation(
+    parameter: PARAM
+  )(
+    using Arena,
     Context,
     Block,
     TestbenchContext[I]
-  ) ?=> Unit =
+  ): Unit =
     import me.jiuyang.tblib.default.given
     step()
 

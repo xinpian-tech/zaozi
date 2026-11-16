@@ -160,6 +160,16 @@ automatically added to this stimulus-only callback. Override `simulation` for
 custom behavior; it can call `step()` to reuse the automatic stimulus setup.
 DUT elaboration still takes its parameter as before.
 
+Override `observe(parameter)` to consume the forwarded, typed Probe interface in
+FIRRTL. The default `architecture` calls this hook after connecting the DUT and
+clock, supplying the Probe interface, layers and a rising-edge `ClockScope`.
+Inside the corresponding `layer`, resolve fields with `wire <== probe.field` and
+use `printf("value=%d", wire)` or `println("value=%d", wire)` to print them during
+simulation. `printf` preserves the format string; `println` appends a newline. No custom
+architecture or simulation is needed for observation, and the default DPI step
+is unchanged. A custom architecture must call `observe` itself if it wants this
+hook, supplying its own observation clock.
+
 Both input paths use the same default port-selection and connection rules in
 `default.TestbenchConnections`: identify the single clock by FIRRTL type, connect
 stimulus inputs, and forward reference outputs. The `default` package supplies
