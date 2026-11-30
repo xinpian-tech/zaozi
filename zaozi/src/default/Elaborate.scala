@@ -14,7 +14,9 @@ import me.jiuyang.zaozi.*
 
 object Elaborate:
   /** Bytecode files in the caller's output directory, indexed by circuit name. */
-  final case class Result(top: String, modules: SortedMap[String, os.Path])
+  final case class Result(top: String, modules: SortedMap[String, os.Path]):
+    def emitSystemVerilog(directory: os.Path): os.Path =
+      org.llvm.circt.scalalib.formal.CirctTools.emitSystemVerilog(top, modules.values, directory)
 
   private val current         = new ThreadLocal[Session]
   private def outputDirectory = os.Path(sys.env.getOrElse("ZAOZI_OUTDIR", ""), os.pwd)

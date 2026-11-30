@@ -10,12 +10,12 @@ import contrib.jmh.JmhModule
 import os.Path
 
 import build.{circtlib, v, LitModule, ZaoziPublishModule, ZaoziScalaModule}
-import build.testlib
+import build.{smtlib, testlib}
 
 object `package` extends ZaoziScalaModule with ScalafmtModule with ZaoziPublishModule { m =>
   def scalaVersion = Task(v.scala)
   def mvnDeps      = Seq(v.mainargs, v.oslib, v.upickle, v.sourcecode)
-  def moduleDeps   = Seq(circtlib)
+  def moduleDeps   = Seq(circtlib, smtlib)
 
   // Due to a bug of macro in utest, we have to disable -Xcheck-macros to make dotty happy
   override def scalacOptions: T[Seq[String]] = Task(
@@ -32,6 +32,16 @@ object `package` extends ZaoziScalaModule with ScalafmtModule with ZaoziPublishM
   override def manifest: T[mill.util.JarManifest] = Task(
     super.manifest().add("Enable-Native-Access" -> "ALL-UNNAMED")
   )
+
+  /** Compile user-authored goals against this build of Zaozi. */
+  def goalToolchain = Task {
+    ujson.Obj(
+      "compiler" -> ujson.Arr.from(scalaCompilerClasspath().map(_.path.toString)),
+      "classpath" -> ujson.Arr.from(runClasspath().map(_.path.toString)),
+      "options" -> ujson.Arr.from(scalacOptions()),
+      "jvm" -> ujson.Arr.from(circtlib.forkArgs())
+    )
+  }
 
   object lit extends ZaoziScalaModule with ScalafmtModule {
     def scalaVersion = Task(v.scala)

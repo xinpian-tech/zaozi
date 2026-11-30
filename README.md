@@ -29,6 +29,21 @@ Developers adding new dialects to Zaozi should expose them in CIRCT and include 
 The core DSL implementation, encompassing the type system and build entries.
 It focuses on module-level construction, allowing modules to implement specific interfaces without extending from a base class.
 
+### Generate stimuli with SIR
+
+`Gen` takes a clocked Zaozi expression and declares a named cover through `SVAApi`. For example, `Gen(io.valid, "seen", count = 4, distinctBy = Seq("sample"))` asks for up to four traces with distinct endpoint values of `sample`. The DUT binding must expose `sample` as a port. The `smtlib` module provides the single-clock transition model and the native Z3 session. SIR applies the reset sequence and transaction prefix, reads each witness, and excludes its projection before asking for the next trace.
+
+Call `prepare` on the generator returned by `Gen.elaborate` to compile the finite cover monitor. At generation time, supply the RTL that connects the DUT to that monitor, the clock and endpoint names, and the transaction driver. SIR includes the monitor source automatically.
+
+```scala
+val generator = elaborated.prepare(drivenPorts, timing)
+val result = generator.generate("seen", prefix = Seq(0), budget = 12) { goal =>
+  BoundDesign("top", "clk", "hit", Seq(dut, wrapper), driver)
+}
+```
+
+The wrapper instantiates `goal.monitorModule` and connects its `seen` output to `hit`. The current driver supplies one 32-bit integer per transaction. It observes the endpoint after the last rising edge while the last input is still driven. The returned result and `seen/stimulus.json` contain the input suffixes, their projections and the reason enumeration stopped. Use `StimulusGenerator.open` to resume a prepared elaboration in another process. [Generation API](zaozi/src/sir/StimulusGenerator.scala) · [Executable example](zaozi/tests/src/SIRSpec.scala)
+
 ## Design Philosophy
 
 Zaozi emphasizes a modular and minimalistic approach, delegating build processes to MLIR via C-API.
