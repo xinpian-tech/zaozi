@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package me.jiuyang.zaozi.sir
 
+import me.jiuyang.smtlib.Projection
+
 /** A signed bit-vector input to the goal module. The solver chooses one value for the entire trace, including its
   * prefix. The LTL expression reads that port.
   */
@@ -8,14 +10,17 @@ case class TraceParameter(port: String, width: Int, min: Int, max: Int):
   require(GenerationRequest.identifier(port) && width >= 2 && width <= 32, "invalid parameter port or width")
   require(min <= max && min >= -(1L << (width - 1)) && max < (1L << (width - 1)), "invalid signed parameter range")
 
+  /** Observe the value chosen for this parameter when enumerating traces. */
+  def projection: Projection = Projection.port(port)
+
 case class GenerationRequest(
   count:      Int = 1,
   maxCycles:  Option[Int] = None,
   parameters: Seq[TraceParameter] = Nil,
-  distinctBy: Seq[String] = Nil):
+  distinctBy: Seq[Projection] = Nil):
   require(count > 0 && maxCycles.forall(_ > 0), "count and maxCycles must be positive")
   require(parameters.map(_.port).distinct.size == parameters.size, "duplicate parameter")
-  require(distinctBy.distinct == distinctBy && distinctBy.forall(GenerationRequest.identifier), "invalid projection")
+  require(distinctBy.distinct == distinctBy, "invalid projection")
   def json: ujson.Obj =
     val value = ujson.Obj("count" -> count)
     maxCycles.foreach(n => value("maxCycles") = n)
@@ -23,7 +28,7 @@ case class GenerationRequest(
       value("parameters") = ujson.Arr.from(
         parameters.map(p => ujson.Obj("port" -> p.port, "width" -> p.width, "min" -> p.min, "max" -> p.max))
       )
-    if distinctBy.nonEmpty then value("distinctBy") = ujson.Arr.from(distinctBy.map(ujson.Str(_)))
+    if distinctBy.nonEmpty then value("distinctBy") = ujson.Arr.from(distinctBy.map(_.json))
     value
 
 object GenerationRequest:
@@ -39,5 +44,5 @@ object GenerationRequest:
       value("count").num.toInt,
       fields.get("maxCycles").map(_.num.toInt),
       params,
-      fields.get("distinctBy").toSeq.flatMap(_.arr).map(_.str)
+      fields.get("distinctBy").toSeq.flatMap(_.arr).map(Projection.read)
     )

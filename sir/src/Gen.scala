@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package me.jiuyang.zaozi.sir
 
+import me.jiuyang.smtlib.Projection
+
 import me.jiuyang.zaozi.*
 import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.ltltpe.*
@@ -22,7 +24,7 @@ object Gen:
     count:      Int = 1,
     maxCycles:  Option[Int] = None,
     parameters: Seq[TraceParameter] = Nil,
-    distinctBy: Seq[String] = Nil
+    distinctBy: Seq[Projection] = Nil
   )(
     using plan: Plan
   )(

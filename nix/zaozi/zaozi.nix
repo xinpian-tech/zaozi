@@ -33,6 +33,7 @@ let
           ./../../decoder
           ./../../zaozi
           ./../../smtlib
+          ./../../sir
           ./../../stdlib
           ./../../testlib
           ./../../rvdecoderdb
@@ -86,6 +87,8 @@ let
 
       add-determinism -j $NIX_BUILD_CORES out/zaozi/assembly.dest/out.jar
 
+      add-determinism -j $NIX_BUILD_CORES out/sir/assembly.dest/out.jar
+      mv out/sir/assembly.dest/out.jar $out/share/java/sir.jar
       mv out/zaozi/assembly.dest/out.jar $out/share/java/elaborator.jar
     '';
   };

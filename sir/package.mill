@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+package build.sir
+
+import mill._
+import mill.scalalib.TestModule.Utest
+import mill.scalalib._
+import mill.scalalib.scalafmt._
+import build.{circtlib, smtlib, v, zaozi, ZaoziPublishModule, ZaoziScalaModule}
+
+object `package` extends ZaoziScalaModule with ScalafmtModule with ZaoziPublishModule {
+  def scalaVersion = Task(v.scala)
+  def moduleDeps   = Seq(smtlib, zaozi)
+  def mvnDeps      = Seq(v.oslib, v.upickle, v.sourcecode)
+  override def scalacOptions: T[Seq[String]] = Task(super.scalacOptions() :+ "-experimental")
+  override def forkArgs: T[Seq[String]] = Task(super.forkArgs() ++ circtlib.forkArgs())
+
+  /** Compile user-authored goals against this build of Zaozi. */
+  def goalToolchain = Task {
+    ujson.Obj(
+      "compiler" -> ujson.Arr.from(scalaCompilerClasspath().map(_.path.toString)),
+      "classpath" -> ujson.Arr.from(runClasspath().map(_.path.toString)),
+      "options" -> ujson.Arr.from(scalacOptions()),
+      "jvm" -> ujson.Arr.from(forkArgs())
+    )
+  }
+
+  object tests extends ScalaTests with ScalafmtModule with Utest {
+    def mvnDeps = Seq(v.utest)
+    override def forkArgs: T[Seq[String]] = Task(super.forkArgs() ++ circtlib.forkArgs())
+  }
+}

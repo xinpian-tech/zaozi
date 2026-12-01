@@ -42,7 +42,9 @@ final class StimulusGenerator private[sir] (
           s"invalid monitor input for parameter ${p.port}"
         )
       val missing =
-        ((interface.dependencies(label) ++ request.distinctBy) intersect symbolic) -- request.parameters.map(_.port)
+        ((interface.dependencies(label) ++ request.distinctBy.flatMap(
+          _.ports
+        )) intersect symbolic) -- request.parameters.map(_.port)
       require(missing.isEmpty, s"$label uses undeclared trace parameters: ${missing.mkString(", ")}")
     this
 
