@@ -114,6 +114,13 @@ object GoalScope:
     case t: Tuple                     =>
       val parts = t.productIterator.map(suffix).toVector
       Option.when(parts.forall(_.isDefined))(parts.flatten.mkString("_"))
+    case p: Product                   =>
+      // A case-class row: all of its fields when they are short, otherwise its first name-like String field.
+      suffix(Tuple.fromProduct(p))
+        .filter(_.length <= 24)
+        .orElse(p.productIterator.collectFirst {
+          case s: String if s.matches("[A-Za-z0-9_]+") => s
+        })
     case _ => None
 
   private[sir] def describe(value: Any): String =

@@ -92,16 +92,26 @@ object DslSpec extends TestSuite:
         assert("""pair_2_b:\s*cover property""".r.findFirstIn(os.read(out / "DslGoals.sv")).isDefined)
       finally os.remove.all(out)
 
-    test("values that are not label-safe are numbered"):
+    test("case-class rows are labelled by their fields or name, other values by position"):
       val out = os.temp.dir()
       try
         case class Row(op: Int, name: String)
+        case class Op(name: String, funct7: Int, funct3: Int, description: String)
+        case class Odd(a: Double)
         val report = elaborate(out) {
           val io = summon[Interface[DslIO]]
-          goals(sweep("row", Seq(Row(1, "x"), Row(2, "y")))(r => io.op === BigInt(r.op).U(4)))
+          goals {
+            sweep("row", Seq(Row(1, "x"), Row(2, "y")))(r => io.op === BigInt(r.op).U(4))
+            sweep("op", Seq(Op("ADD", 0, 0, "add registers"), Op("SUB", 32, 0, "subtract registers")))(o =>
+              io.op === BigInt(o.funct3).U(4)
+            )
+            sweep("odd", Seq(Odd(0.5), Odd(1.5)))(_ => io.valid)
+          }
         }
-        assert(report("requests").obj.keys.toVector == Vector("row_0", "row_1"))
-        assert(report("provenance")("row_1")("parameter").str == "Row(2,y)")
+        assert(
+          report("requests").obj.keys.toVector == Vector("row_1_x", "row_2_y", "op_ADD", "op_SUB", "odd_0", "odd_1")
+        )
+        assert(report("provenance")("row_2_y")("parameter").str == "Row(2,y)")
       finally os.remove.all(out)
 
     test("expansion limits stop a family before it builds hardware"):
