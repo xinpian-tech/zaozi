@@ -5,11 +5,11 @@ import mill._
 import mill.scalalib.TestModule.Utest
 import mill.scalalib._
 import mill.scalalib.scalafmt._
-import build.{circtlib, smtlib, v, zaozi, ZaoziPublishModule, ZaoziScalaModule}
+import build.{circtlib, v, zaozi, ZaoziPublishModule, ZaoziScalaModule}
 
 object `package` extends ZaoziScalaModule with ScalafmtModule with ZaoziPublishModule {
   def scalaVersion = Task(v.scala)
-  def moduleDeps   = Seq(smtlib, zaozi)
+  def moduleDeps   = Seq(zaozi)
   def mvnDeps      = Seq(v.oslib, v.upickle, v.sourcecode)
   override def scalacOptions: T[Seq[String]] = Task(super.scalacOptions() :+ "-experimental")
   override def forkArgs: T[Seq[String]] = Task(super.forkArgs() ++ circtlib.forkArgs())

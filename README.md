@@ -31,48 +31,23 @@ It focuses on module-level construction, allowing modules to implement specific 
 
 ## SIR
 
-The `sir` module depends on `smtlib` and `zaozi`. Zaozi supplies the clocked LTL/SVA, hardware types and elaboration APIs.
+The `sir` module depends on `zaozi`, which supplies the clocked LTL/SVA, hardware types and elaboration APIs.
 
-`Gen` takes a clocked Zaozi expression and declares a named cover through `SVAApi`. For example, `Gen(io.valid, "seen", count = 4, distinctBy = Seq(Projection.port("sample")))` asks for up to four traces with distinct endpoint values of `sample`. The DUT binding exposes `sample` as a port. To group traces by a computed endpoint value, use the ordinary `smtlib` bit-vector operators inside a projection.
-
-```scala
-import me.jiuyang.smtlib.Projection
-val lowBit = Projection.on("sample" -> 32) { args =>
-  import me.jiuyang.smtlib.default.{*, given}
-  args.head.extract(0, BitVector(false, 1))
-}
-```
-
-With `distinctBy = Seq(lowBit)`, all even samples share one key and all odd samples share the other. The `smtlib` module provides the single-clock transition model and the native Z3 session. SIR applies the reset sequence and transaction prefix, reads each witness, and excludes its projection before asking for the next trace.
-
-Call `prepare` on the generator returned by `Gen.elaborate` to compile the finite cover monitor. At generation time, supply the RTL that connects the DUT to that monitor, the clock and endpoint names, and the transaction driver. SIR includes the monitor source automatically.
+Declare a clocked goal with `Gen(goal, label)`. Each label identifies an independent cover search that yields one witness when reachable within the configured bound. Scala functions, loops and collections can register families of goals during elaboration.
 
 ```scala
-val generator = elaborated.prepare(drivenPorts, timing)
-val result = generator.generate("seen", prefix = Seq(0), budget = 12) { goal =>
-  BoundDesign("top", "clk", "hit", Seq(dut, wrapper), driver)
-}
+for value <- Seq(1, 3, 7) do
+  Gen(io.valid & (io.data === BigInt(value).U(8)), s"sample_$value")
 ```
 
-The wrapper instantiates `goal.monitorModule` and connects its `seen` output to `hit`. The current driver supplies one 32-bit integer per transaction. It observes the endpoint after the last rising edge while the last input is still driven. The returned result and `seen/stimulus.json` contain the input suffixes, their projections and the reason enumeration stopped. Use `StimulusGenerator.open` to resume a prepared elaboration in another process. [Generation API](sir/src/StimulusGenerator.scala) · [Executable example](sir/tests/src/SIRSpec.scala)
-
-### Plan values before formal cover search
-
-Pass `SearchSettings(twoStage = Some(plan))` to `generate` to open a separate SMT session for candidate planning. A plan ranges over the goal’s signed trace parameters and any requested unsigned endpoint bit patterns. Scala can order or filter partial assignments. The planner fills the remaining axes and enforces bit-vector equalities. For a stride goal with two five-bit outputs, this plan tries small odd left strides in order and asks SMT for the right stride whose five-bit sum with the left is 12.
+`Gen` emits a named Zaozi cover. `Gen.elaborate` reads the cover labels from the elaborated goal module and writes the SystemVerilog and `report.json`. An external formal backend can consume the named properties directly or bind the outputs of the finite monitor to the DUT.
 
 ```scala
-val left = EndpointTarget("left", Projection.port("stride_1_o"), 5)
-val right = EndpointTarget("right", Projection.port("stride_2_o"), 5)
-val sum = Projection.on("left" -> 5, "right" -> 5) { args =>
-  import me.jiuyang.smtlib.default.{*, given}
-  args(0) + args(1)
-}
-val rows = for x <- 1L to 5L if x % 2 == 1 yield Map("left" -> x)
-val plan = CandidatePlan(Seq(left, right), partitions = rows, equalities = Seq(sum -> 12L))
-val search = SearchSettings(twoStage = Some(plan))
+val elaborated = StimulusGenerator.open(elaborationDirectory, workDirectory)
+elaborated.prepare(drivenPorts, MonitorTiming("clock", "reset", false, "valid", 64))
 ```
 
-The formal session fixes each candidate, reapplies setup and prefix, and searches the specified horizons. A successful witness counts against the goal’s `count`. Its observed `distinctBy` tuple is excluded across candidates and horizons. With an empty projection, the input suffix is the key. `candidatesTried` counts unique candidate tuples submitted to formal. `plan_exhausted` refers to the supplied partitions within the cycle bound, `candidate_limit` means further candidates were available beyond `maxCandidates`, and `unknown` means a solver could not decide a query. By default generation uses joint solving. [Planning API](sir/src/CandidatePlan.scala)
+Each monitor output in `monitor.sv` has the label of its cover. The experiment backend solves these targets and converts the witnesses to replayable transactions. [Generation API](sir/src/StimulusGenerator.scala) · [Executable example](sir/tests/src/SIRSpec.scala)
 
 ## Design Philosophy
 

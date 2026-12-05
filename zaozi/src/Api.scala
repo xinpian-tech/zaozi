@@ -1197,7 +1197,7 @@ trait ContractApi:
 
 object SVAApi:
   /** Compile named covers into a monitor whose outputs indicate a match on this sample. */
-  export org.llvm.circt.scalalib.formal.FiniteCover.compile as compileMonitor
+  export org.llvm.circt.scalalib.formal.FiniteCover.{compile as compileMonitor, coverLabels}
 
 trait SVAApi:
   def posedge(clock: Referable[Clock]): ClockEvent

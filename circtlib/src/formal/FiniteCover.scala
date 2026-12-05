@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package org.llvm.circt.scalalib.formal
 
+import java.lang.foreign.Arena
 import java.nio.file.Path
+import org.llvm.circt.CAPI as Circt
+import org.llvm.mlir.MlirModule
 import org.llvm.mlir.scalalib.capi.ir.{*, given}
 import scala.collection.mutable
 
@@ -12,6 +15,40 @@ object FiniteCover:
   import HardwareModule.*
   private val sampledPast = """\$past\(\{\{0\}\}, (\d+), , @\(posedge \{\{1\}\}\)\)""".r
   case class Interface(widths: Map[String, Int], dependencies: Map[String, Set[String]])
+
+  /** Read cover labels in declaration order from the elaborated top module. */
+  def coverLabels(file: os.Path, top: String): Vector[String] =
+    given arena: Arena = Arena.ofConfined()
+    try
+      given ctx: Context = summon[ContextApi].contextCreateWithThreading(false)
+      try
+        DialectHandle(Circt.mlirGetDialectHandle__firrtl__(arena)).loadDialect
+        val module = summon[ModuleApi].moduleCreateParse(os.read.bytes(file))
+        require(MlirModule.ptr(module.segment).address() != 0, s"could not parse $file")
+        try
+          val circuit = ops(module.getBody).find(name(_) == "firrtl.circuit")
+            .getOrElse(throw new IllegalArgumentException(s"missing FIRRTL circuit in $file"))
+          val design  = ops(circuit.getRegion(0).getFirstBlock).find { op =>
+            name(op) == "firrtl.module" && op.getAttributeByName("sym_name").stringAttrGetValue == top
+          }.getOrElse(throw new IllegalArgumentException(s"missing goal module $top"))
+          val labels = Vector.newBuilder[String]
+          design.walk(
+            op =>
+              if name(op) == "firrtl.int.verif.cover" then
+                labels += attr(op, "label").map(_.stringAttrGetValue).getOrElse("")
+              WalkResultEnum.Advance
+            ,
+            WalkEnum.PreOrder
+          )
+          val names = labels.result()
+          val seen  = mutable.Set.empty[String]
+          for label <- names do
+            require(label.matches("[a-zA-Z_][a-zA-Z0-9_]*"), s"invalid cover label '$label'")
+            require(seen.add(label), s"duplicate cover label: $label")
+          names
+        finally module.destroy()
+      finally ctx.destroy()
+    finally arena.close()
 
   def compile(
     work:        os.Path,
@@ -82,7 +119,6 @@ object FiniteCover:
       def delay(x: Value, n: Int):            Value = (0 until n).foldLeft(x) { (p, _) =>
         stages.getOrElseUpdate(
           key(p), {
-            require(stages.size + matches.size < 50000, "finite sequence exceeds monitor expansion limit")
             val w                = width(p.getType)
             b.value(
               "seq.compreg",
@@ -97,7 +133,6 @@ object FiniteCover:
       def either(xs:  Seq[Value]):            Value = if xs.size == 1 then xs.head else b.value("comb.or", xs, bit)
       def endpoint(seq: Value, start: Value): Value = matches.getOrElseUpdate(
         (key(seq), key(start)), {
-          require(matches.size + stages.size < 50000, "finite sequence exceeds monitor expansion limit")
           require(seq.isOpResult, "expected a finite sequence")
           val op   = seq.opResultGetOwner
           val args = operands(op)
