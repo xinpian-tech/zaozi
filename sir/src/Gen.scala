@@ -12,6 +12,7 @@ import java.lang.foreign.Arena
 
 object Gen:
   export StimulusGenerator.elaborate
+  export Dsl.*
 
   def apply(
     goal:  Referable[Bool] | Sequence | Property,
@@ -29,6 +30,6 @@ object Gen:
   ): Unit =
     val property = goal match
       case b: Referable[Bool @unchecked] => b.S
-      case s: Sequence                  => s
-      case p: Property                  => p
+      case s: Sequence                   => s
+      case p: Property                   => p
     Cover(property, label)

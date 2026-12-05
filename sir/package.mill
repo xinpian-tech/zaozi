@@ -24,8 +24,15 @@ object `package` extends ZaoziScalaModule with ScalafmtModule with ZaoziPublishM
     )
   }
 
+  def goalToolchainFile = Task {
+    os.write(Task.dest / "toolchain.json", ujson.write(goalToolchain(), indent = 2))
+    PathRef(Task.dest / "toolchain.json")
+  }
+
   object tests extends ScalaTests with ScalafmtModule with Utest {
     def mvnDeps = Seq(v.utest)
-    override def forkArgs: T[Seq[String]] = Task(super.forkArgs() ++ circtlib.forkArgs())
+    // The whitelist runs while compiling a goal body, so tests compile goals through the experiment toolchain.
+    override def forkArgs: T[Seq[String]] =
+      Task(super.forkArgs() ++ circtlib.forkArgs() :+ s"-Dsir.goalToolchain=${goalToolchainFile().path}")
   }
 }

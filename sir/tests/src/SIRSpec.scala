@@ -52,9 +52,9 @@ object SIRSpec extends TestSuite:
       val out = os.temp.dir()
       try
         elaborate(out, 1)
-        val timing             =
+        val timing  =
           MonitorTiming(clock = "clock", reset = "reset", resetActiveLow = false, valid = "ib1", maxCycles = 8)
-        val ports              = Set("clock", "reset", "ib0", "ib1")
+        val ports   = Set("clock", "reset", "ib0", "ib1")
         StimulusGenerator.open(out, out).prepare(ports, timing)
         assert(os.isFile(out / "monitor.sv"))
         val failure = intercept[IllegalArgumentException] {
