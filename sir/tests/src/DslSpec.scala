@@ -67,6 +67,7 @@ object DslSpec extends TestSuite:
             onlyIf(false)(goal("never")(io.valid))
             goal("handshake")(chainWithin(1, 3)(io.valid & !io.ready, io.valid & io.ready))
             goal("eventually")(chainWithin(0, Some(2))(io.valid, io.ready))
+            goal("long")(chainWithin(1, 10000)(io.valid, io.ready))
           }
         }
         val labels = report("requests").obj.keys.toVector
@@ -81,7 +82,8 @@ object DslSpec extends TestSuite:
             "pair_2_a",
             "pair_2_b",
             "handshake",
-            "eventually"
+            "eventually",
+            "long"
           )
         )
         val origin = report("provenance")("delta_m1")
@@ -116,6 +118,12 @@ object DslSpec extends TestSuite:
           elaborate(out)(goals(goal("long")(repeat(65)(summon[Interface[DslIO]].valid))))
         }
         assert(chained.getMessage.contains("repeat count 65"))
+        val late    = intercept[GoalError] {
+          elaborate(out)(
+            goals(goal("late")(chainWithin(65, 70)(summon[Interface[DslIO]].valid, summon[Interface[DslIO]].ready)))
+          )
+        }
+        assert(late.getMessage.contains("chain delay 65..70"))
       finally os.remove.all(out)
 
     test("labels from two families cannot collide"):
@@ -172,6 +180,7 @@ object DslSpec extends TestSuite:
           case None    => -1
         onlyIf(total > 0 && kind == 0)(sweep("word", words)(w => chain(io.valid, op(w))))
         cross("pair", 1 to 2, Seq("a", "b"))((n, _) => repeat(n)(io.ready & past(io.valid, 1)))
+        goal("spelled")((io.valid && !io.ready || io.ready).S.##(1)(io.valid).S)
       """)
       assert(log.nonEmpty, ok)
 
