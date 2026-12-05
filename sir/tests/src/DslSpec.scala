@@ -66,6 +66,7 @@ object DslSpec extends TestSuite:
             cross("pair", Seq(1, 2), Seq("a", "b"))((n, s) => chain(io.valid, repeat(n)(io.ready)))
             onlyIf(false)(goal("never")(io.valid))
             goal("handshake")(chainWithin(1, 3)(io.valid & !io.ready, io.valid & io.ready))
+            goal("eventually")(chainWithin(0, Some(2))(io.valid, io.ready))
           }
         }
         val labels = report("requests").obj.keys.toVector
@@ -79,7 +80,8 @@ object DslSpec extends TestSuite:
             "pair_1_b",
             "pair_2_a",
             "pair_2_b",
-            "handshake"
+            "handshake",
+            "eventually"
           )
         )
         val origin = report("provenance")("delta_m1")

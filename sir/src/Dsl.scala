@@ -93,27 +93,38 @@ object Dsl:
 
   /** Consecutive steps separated by `lo` to `hi` clocks. */
   def chainWithin(
-    lo:          Int,
-    hi:          Int
-  )(steps:       (Referable[Bool] | Sequence)*
+    lo:    Int,
+    hi:    Int
+  )(steps: (Referable[Bool] | Sequence)*
   )(
     using scope: GoalScope,
-    line:        sourcecode.Line
+    line:  sourcecode.Line
+  ): Sequence = chainWithin(lo, Some(hi))(steps*)
+
+  /** Consecutive steps separated by `lo` to `hi` clocks, with the delay arguments of Zaozi's `##(lo, Some(hi))`;
+    * `None` leaves the gap unbounded within the formal search.
+    */
+  def chainWithin(
+    lo:    Int,
+    hi:    Option[Int]
+  )(steps: (Referable[Bool] | Sequence)*
+  )(
+    using scope: GoalScope,
+    line:  sourcecode.Line
   ): Sequence =
     import scope.given
     given sourcecode.Name.Machine = sourcecode.Name.Machine("chain")
+    val bound = scope.limits.steps
     if steps.isEmpty then throw GoalError(s"line ${line.value}: chain needs at least one step")
-    if steps.size > scope.limits.steps then
-      throw GoalError(
-        s"line ${line.value}: chain has ${steps.size} steps; a witness has at most ${scope.limits.steps} clocks"
-      )
-    if lo < 0 || hi < lo || hi > scope.limits.steps then
-      throw GoalError(s"line ${line.value}: chain delay $lo..$hi must satisfy 0 <= lo <= hi <= ${scope.limits.steps}")
+    if steps.size > bound then
+      throw GoalError(s"line ${line.value}: chain has ${steps.size} steps; a witness has at most $bound clocks")
+    if lo < 0 || lo > bound || hi.exists(h => h < lo || h > bound) then
+      throw GoalError(s"line ${line.value}: chain delay $lo..${hi.getOrElse("$")} must satisfy 0 <= lo <= hi <= $bound")
     def sequence(step: Referable[Bool] | Sequence): Sequence = step match
       case b: Referable[Bool @unchecked] => b.S
-      case s: Sequence                   => s
+      case s: Sequence                  => s
     steps.tail.foldLeft(sequence(steps.head)) { (seq, step) =>
-      if lo == hi then seq.##(lo)(sequence(step)) else seq.##(lo, Some(hi))(sequence(step))
+      if hi.contains(lo) then seq.##(lo)(sequence(step)) else seq.##(lo, hi)(sequence(step))
     }
 
   /** `step` on `n` consecutive clocks. */
