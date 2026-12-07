@@ -16,7 +16,7 @@ import java.lang.foreign.Arena
   * {{{
   * goals {
   *   val ops = Seq(0, 1, 2, 3)
-  *   sweep("alu_op", ops)(op => chain(io.opcode === op.U(2), io.valid))
+  *   sweep("alu_op", ops)(op => (io.opcode === op.U(2)).S.##(1)(io.valid))
   *   cross("pair", 1 to 4, 1 to 64)((i, o) => request(i, o))
   *   onlyIf(hasParity)(goal("parity_irq")(io.parityErr.S.##(1, Some(2))(io.irq)))
   * }
@@ -82,67 +82,6 @@ object Dsl:
   ): Unit =
     if condition then families
 
-  /** `steps(0) ##1 steps(1) ##1 ...`: consecutive clocks. */
-  def chain(
-    steps:       (Referable[Bool] | Sequence)*
-  )(
-    using scope: GoalScope,
-    line:        sourcecode.Line
-  ): Sequence =
-    chainWithin(1, 1)(steps*)
-
-  /** Consecutive steps separated by `lo` to `hi` clocks. */
-  def chainWithin(
-    lo:          Int,
-    hi:          Int
-  )(steps:       (Referable[Bool] | Sequence)*
-  )(
-    using scope: GoalScope,
-    line:        sourcecode.Line
-  ): Sequence = chainWithin(lo, Some(hi))(steps*)
-
-  /** Consecutive steps separated by `lo` to `hi` clocks, with the delay arguments of Zaozi's `##(lo, Some(hi))`; `None`
-    * leaves the gap unbounded within the formal search.
-    */
-  def chainWithin(
-    lo:          Int,
-    hi:          Option[Int]
-  )(steps:       (Referable[Bool] | Sequence)*
-  )(
-    using scope: GoalScope,
-    line:        sourcecode.Line
-  ): Sequence =
-    import scope.given
-    given sourcecode.Name.Machine = sourcecode.Name.Machine("chain")
-    val bound                     = scope.limits.steps
-    if steps.isEmpty then throw GoalError(s"line ${line.value}: chain needs at least one step")
-    if steps.size > bound then
-      throw GoalError(s"line ${line.value}: chain has ${steps.size} steps; a witness has at most $bound clocks")
-    // A gap beyond the formal bound only reaches past the search horizon, as with Zaozi's ##; a first step beyond it
-    // could never be witnessed.
-    if lo < 0 || lo > bound || hi.exists(_ < lo) then
-      throw GoalError(
-        s"line ${line.value}: chain delay $lo..${hi.getOrElse("$")} must satisfy 0 <= lo <= $bound and lo <= hi"
-      )
-    def sequence(step: Referable[Bool] | Sequence): Sequence = step match
-      case b: Referable[Bool @unchecked] => b.S
-      case s: Sequence                   => s
-    steps.tail.foldLeft(sequence(steps.head)) { (seq, step) =>
-      if hi.contains(lo) then seq.##(lo)(sequence(step)) else seq.##(lo, hi)(sequence(step))
-    }
-
-  /** `step` on `n` consecutive clocks. */
-  def repeat(
-    n:           Int
-  )(step:        Referable[Bool] | Sequence
-  )(
-    using scope: GoalScope,
-    line:        sourcecode.Line
-  ): Sequence =
-    if n < 1 || n > scope.limits.steps then
-      throw GoalError(s"line ${line.value}: repeat count $n must be between 1 and ${scope.limits.steps}")
-    chain(Vector.fill(n)(step)*)
-
   extension (lhs: Referable[Bool])
     /** Scala's Boolean spelling of hardware `&`, accepted inside goal bodies. */
     def &&(
@@ -165,12 +104,6 @@ object Dsl:
       import scope.given
       given sourcecode.Name.Machine = sourcecode.Name.Machine("or")
       lhs | rhs
-
-  extension (sequence: Sequence)
-    /** A sequence is already sampled: `.S` returns it unchanged, as it does for a sampled Bool. */
-    def S(
-      using GoalScope
-    ): Sequence = sequence
 
   /** Check a goal body against the SIR whitelist at compile time, then register its families. */
   inline def goals(

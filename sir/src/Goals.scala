@@ -15,8 +15,8 @@ import scala.collection.mutable
 type Goal = Referable[Bool] | Sequence | Property
 
 /** Hard bounds on what one goal body may register. They are checked before any hardware is built. */
-final case class GoalLimits(perFamily: Int = 4096, total: Int = 8192, steps: Int = 64):
-  require(perFamily > 0 && total >= perFamily && steps > 0, "goal limits must be positive")
+final case class GoalLimits(perFamily: Int = 4096, total: Int = 8192):
+  require(perFamily > 0 && total >= perFamily, "goal limits must be positive")
 
 /** Where a registered cover came from: its family, the parameter that produced it and the source line. */
 final case class Provenance(family: String, index: Int, parameter: String, line: Int)

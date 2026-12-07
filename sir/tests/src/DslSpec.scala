@@ -63,11 +63,11 @@ object DslSpec extends TestSuite:
             val ops = Seq(1, 3)
             sweep("op", ops)(o => io.valid & (io.op === BigInt(o).U(4)))
             forRange("delta", -1 to 0)(d => if d < 0 then io.ready else !io.ready)
-            cross("pair", Seq(1, 2), Seq("a", "b"))((n, s) => chain(io.valid, repeat(n)(io.ready)))
+            cross("pair", Seq(1, 2), Seq("a", "b"))((n, _) => io.valid.S.##(n)(io.ready))
             onlyIf(false)(goal("never")(io.valid))
-            goal("handshake")(chainWithin(1, 3)(io.valid & !io.ready, io.valid & io.ready))
-            goal("eventually")(chainWithin(0, Some(2))(io.valid, io.ready))
-            goal("long")(chainWithin(1, 10000)(io.valid, io.ready))
+            goal("handshake")((io.valid & !io.ready).S.##(1, Some(3))(io.valid & io.ready))
+            goal("eventually")(io.valid.S.##(0, Some(2))(io.ready))
+            goal("long")(io.valid.S.##(1, Some(10000))(io.ready))
           }
         }
         val labels = report("requests").obj.keys.toVector
@@ -117,23 +117,13 @@ object DslSpec extends TestSuite:
     test("expansion limits stop a family before it builds hardware"):
       val out = os.temp.dir()
       try
-        val error   = intercept[GoalError] {
+        val error = intercept[GoalError] {
           elaborate(out) {
             val io = summon[Interface[DslIO]]
             goals(forRange("huge", 0 until 1000000)(i => io.valid))
           }
         }
         assert(error.getMessage.contains("family huge expands to more than 4096 goals"))
-        val chained = intercept[GoalError] {
-          elaborate(out)(goals(goal("long")(repeat(65)(summon[Interface[DslIO]].valid))))
-        }
-        assert(chained.getMessage.contains("repeat count 65"))
-        val late    = intercept[GoalError] {
-          elaborate(out)(
-            goals(goal("late")(chainWithin(65, 70)(summon[Interface[DslIO]].valid, summon[Interface[DslIO]].ready)))
-          )
-        }
-        assert(late.getMessage.contains("chain delay 65..70"))
       finally os.remove.all(out)
 
     test("labels from two families cannot collide"):
@@ -188,9 +178,9 @@ object DslSpec extends TestSuite:
         val kind = named.get("add") match
           case Some(n) => n
           case None    => -1
-        onlyIf(total > 0 && kind == 0)(sweep("word", words)(w => chain(io.valid, op(w))))
-        cross("pair", 1 to 2, Seq("a", "b"))((n, _) => repeat(n)(io.ready & past(io.valid, 1)))
-        goal("spelled")((io.valid && !io.ready || io.ready).S.##(1)(io.valid).S)
+        onlyIf(total > 0 && kind == 0)(sweep("word", words)(w => io.valid.S.##(1)(op(w))))
+        cross("pair", 1 to 2, Seq("a", "b"))((n, _) => io.ready & past(io.valid, n))
+        goal("spelled")((io.valid && !io.ready || io.ready).S.##(1)(io.valid))
       """)
       assert(log.nonEmpty, ok)
 

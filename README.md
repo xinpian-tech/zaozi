@@ -40,6 +40,8 @@ for value <- Seq(1, 3, 7) do
   Gen(io.valid & (io.data === BigInt(value).U(8)), s"sample_$value")
 ```
 
+Within a checked `goals { ... }` body, use `goal`, `sweep`, `forRange`, `cross` and `onlyIf` to register goals and retain their source lines and parameters for feedback. Express clock relationships with Zaozi LTL. For example, `goal("reply")(accepted.S.##(1)(response))` asks for a response one clock after acceptance.
+
 `Gen` emits a named Zaozi cover. `Gen.elaborate` reads the cover labels from the elaborated goal module and writes the SystemVerilog and `report.json`. An external formal backend can consume the named properties directly or bind the outputs of the finite monitor to the DUT.
 
 ```scala
