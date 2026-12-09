@@ -1,0 +1,50 @@
+package build.syntheke
+
+import mill._
+import mill.scalalib._
+import mill.scalalib.TestModule.Utest
+import mill.scalalib.scalafmt._
+
+import build.{circtlib, v, zaozi, ZaoziPublishModule, ZaoziScalaModule}
+
+object `package` extends ZaoziScalaModule with ScalafmtModule with ZaoziPublishModule { m =>
+  def scalaVersion = Task(v.scala)
+  def mvnDeps      = Seq(v.oslib, v.upickle, v.sourcecode)
+
+  object tests extends ScalaTests with ScalafmtModule with Utest {
+    def mvnDeps = Seq(v.utest)
+  }
+
+  object circt extends ZaoziScalaModule with ScalafmtModule {
+    def scalaVersion = Task(v.scala)
+    def moduleDeps   = Seq(m, circtlib)
+
+    override def scalacOptions: T[Seq[String]] = Task(super.scalacOptions() ++ Seq("-experimental"))
+
+    override def forkArgs: T[Seq[String]] = Task(
+      super.forkArgs() ++ circtlib.forkArgs()
+    )
+  }
+
+  object zaoziBackend extends ZaoziScalaModule with ScalafmtModule {
+    def scalaVersion = Task(v.scala)
+    def moduleDeps   = Seq(circt, zaozi)
+
+    override def scalacOptions: T[Seq[String]] = Task(super.scalacOptions() ++ Seq("-experimental"))
+
+    override def forkArgs: T[Seq[String]] = Task(
+      super.forkArgs() ++ circtlib.forkArgs()
+    )
+  }
+
+  object zaoziBackendTests extends ZaoziScalaModule with ScalafmtModule with Utest {
+    def scalaVersion = zaoziBackend.scalaVersion
+    def moduleDeps   = Seq(zaoziBackend)
+    def mvnDeps      = Seq(v.utest)
+    override def scalacOptions = zaoziBackend.scalacOptions
+    override def forkArgs      = zaoziBackend.forkArgs
+    override def forkEnv       = testEnv
+
+    private def testEnv: T[Map[String, String]] = Map("ZAOZI_OUTDIR" -> "artifacts")
+  }
+}
