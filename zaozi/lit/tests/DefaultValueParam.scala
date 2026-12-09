@@ -32,7 +32,7 @@ class TruncateProbe(parameter: TruncateParameter) extends DVBundle[TruncateParam
 
 @generator
 object Truncate extends Generator[TruncateParameter, TruncateLayers, TruncateIO, TruncateProbe]:
-  // VERILOG-LABEL: module Truncate_90db6580(
+  // VERILOG-LABEL: module Truncate_1d5902a1(
   def architecture(parameter: TruncateParameter) =
     // VERILOG-NEXT:   input  [31:0] i,
     // VERILOG-NEXT:   output [15:0] o

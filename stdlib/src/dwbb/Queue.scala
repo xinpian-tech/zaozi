@@ -59,12 +59,15 @@ case class DwbbFifoVerilogParams(
   err_mode: Int,
   rst_mode: Int)
     extends VerilogParameter
+given upickle.default.ReadWriter[DwbbFifoVerilogParams] = upickle.default.macroRW
 
 @generator
 object DwbbFifo
     extends VerilogWrapper[DwbbFifoParameter, DwbbFifoLayers, DwbbFifoIO, DwbbFifoProbe, DwbbFifoVerilogParams]:
   def verilogModuleName(parameter: DwbbFifoParameter) = "DW_fifo_s1_sf"
-  def verilogParameter(parameter: DwbbFifoParameter)  = DwbbFifoVerilogParams(
+  override def moduleParameter(parameter: DwbbFifoParameter): ujson.Value =
+    upickle.default.writeJs(verilogParameter(parameter))
+  def verilogParameter(parameter: DwbbFifoParameter) = DwbbFifoVerilogParams(
     width = parameter.width,
     depth = parameter.entries,
     ae_level = parameter.almostEmptyLevel,

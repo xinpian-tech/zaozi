@@ -5,7 +5,7 @@
 // RUN: rm -rf %t && mkdir -p %t && cd %t
 // RUN: %{test} config %t/config.json --width 32 --use-async-reset false
 // RUN: %{test} design %t/config.json
-// RUN: firld %t/*.mlirbc --base-circuit GCD_35bf2066 --no-mangle | firtool --format=mlir | FileCheck %s --check-prefixes=GCD,SUB
+// RUN: firld %t/*.mlirbc --base-circuit GCD_f9196a13 --no-mangle | firtool --format=mlir | FileCheck %s --check-prefixes=GCD,SUB
 // RUN: rm -rf %t
 
 import me.jiuyang.zaozi.*
