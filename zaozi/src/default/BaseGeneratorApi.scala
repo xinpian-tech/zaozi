@@ -170,8 +170,34 @@ object BaseGeneratorHelper:
     owner:             AnyRef,
     hardwareParameter: ujson.Value
   )(createModule:      (Arena, Context, Circuit) ?=> Unit
+  )(
+    using Arena,
+    Context
   ): Unit =
-    Elaborate.generate(moduleName, owner, hardwareParameter)(file => writeMlirbc(moduleName, file)(createModule))
+    Elaborate.unitDefinitions.value match
+      case Some(definitions) =>
+        definitions.define(moduleName, owner, hardwareParameter)(buildModule(moduleName)(createModule))
+      case None              =>
+        Elaborate.generate(moduleName, owner, hardwareParameter)(file => writeMlirbc(moduleName, file)(createModule))
+
+  private def buildModule(
+    moduleName:   String
+  )(createModule: (Arena, Context, Circuit) ?=> Unit
+  )(
+    using Arena,
+    Context
+  ): MlirModule =
+    given module: MlirModule = summon[MlirModuleApi].moduleCreateEmpty(summon[LocationApi].locationUnknownGet)
+    try
+      given Circuit = summon[CircuitApi].op(moduleName)
+      summon[Circuit].appendToModule()
+      createModule
+      summon[Circuit].declareInstantiatedModules()
+      module
+    catch
+      case error: Throwable =>
+        module.destroy()
+        throw error
 
   private[default] def writeMlirbc(moduleName: String, file: os.Path)(createModule: (Arena, Context, Circuit) ?=> Unit)
     : Unit =
@@ -182,13 +208,8 @@ object BaseGeneratorHelper:
         summon[FirrtlDialect].loadDialect
         summon[LtlDialect].loadDialect
         summon[VerifDialect].loadDialect
-        given module: MlirModule = summon[MlirModuleApi].moduleCreateEmpty(summon[LocationApi].locationUnknownGet)
-        try
-          given Circuit = summon[CircuitApi].op(moduleName)
-          summon[Circuit].appendToModule()
-          createModule
-          summon[Circuit].declareInstantiatedModules()
-          ModuleBytecode.write(module, file)
+        val module = buildModule(moduleName)(createModule)
+        try ModuleBytecode.write(module, file)
         finally module.destroy()
       finally context.destroy()
     finally arena.close()
