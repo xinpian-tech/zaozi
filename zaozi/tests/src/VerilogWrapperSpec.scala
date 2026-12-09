@@ -66,3 +66,60 @@ object VerilogWrapperSpec extends TestSuite:
         val idxZ    = extLine.indexOf("Z_WIDTH")
         assert(idxA > 0, idxA < idxM, idxM < idxZ)
       }
+
+    test("Elaborate deduplicates matching moduleParameter and rejects conflicting moduleName definitions"):
+      @generator
+      object CollidingA
+          extends VerilogWrapper[
+            WidthSpecParameter,
+            WidthSpecLayers,
+            ParallelIO,
+            WidthSpecProbe,
+            UnsortedVerilogParams
+          ]:
+        override def moduleName(parameter: WidthSpecParameter): String                = "SharedExt"
+        def verilogModuleName(parameter:   WidthSpecParameter): String                = "SharedExt"
+        def verilogParameter(parameter: WidthSpecParameter):    UnsortedVerilogParams =
+          UnsortedVerilogParams(Z_WIDTH = parameter.width, A_MODE = "fast", M_DEPTH = 16)
+
+      @generator
+      object CollidingB
+          extends VerilogWrapper[
+            WidthSpecParameter,
+            WidthSpecLayers,
+            ParallelIO,
+            WidthSpecProbe,
+            UnsortedVerilogParams
+          ]:
+        override def moduleName(parameter: WidthSpecParameter): String                = "SharedExt"
+        def verilogModuleName(parameter:   WidthSpecParameter): String                = "SharedExt"
+        def verilogParameter(parameter: WidthSpecParameter):    UnsortedVerilogParams =
+          UnsortedVerilogParams(Z_WIDTH = parameter.width, A_MODE = "fast", M_DEPTH = 16)
+
+      @generator
+      object SameNameDiffParamTop extends Generator[WidthSpecParameter, WidthSpecLayers, ParallelIO, WidthSpecProbe]:
+        def architecture(parameter: WidthSpecParameter) =
+          val io = summon[Interface[ParallelIO]]
+          val a  = CollidingA.instantiate(WidthSpecParameter(8))
+          val b  = CollidingA.instantiate(WidthSpecParameter(16))
+          a.io.i := io.i
+          b.io.i := a.io.o
+          io.o   := b.io.o
+
+      @generator
+      object SameNameDiffOwnerTop extends Generator[WidthSpecParameter, WidthSpecLayers, ParallelIO, WidthSpecProbe]:
+        def architecture(parameter: WidthSpecParameter) =
+          val io = summon[Interface[ParallelIO]]
+          val a  = CollidingA.instantiate(parameter)
+          val b  = CollidingB.instantiate(parameter)
+          a.io.i := io.i
+          b.io.i := a.io.o
+          io.o   := b.io.o
+
+      withDirectory { directory =>
+        val p  = WidthSpecParameter(8)
+        val e1 = intercept[IllegalArgumentException] { Elaborate(SameNameDiffParamTop, p, directory) }
+        assert(e1.getMessage.contains("SharedExt"))
+        val e2 = intercept[IllegalArgumentException] { Elaborate(SameNameDiffOwnerTop, p, directory) }
+        assert(e2.getMessage.contains("SharedExt"))
+      }

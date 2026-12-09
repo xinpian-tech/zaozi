@@ -123,11 +123,13 @@ object RecordSpec extends TestSuite:
             io.field(s"output_$i") := io.field(s"input_$i")
             layer("verification"):
               probe.field[RProbe[UInt]](s"probe_$i") <== io.field[UInt](s"input_$i")
-      RecordAsInterface.verilogTest(RecordSpecParameter(2, 32))(
+      val parameter = RecordSpecParameter(2, 32)
+      val moduleName = RecordAsInterface.moduleName(parameter)
+      RecordAsInterface.verilogTest(parameter)(
         "assign output_0 = input_0;",
         "assign output_1 = input_1;",
-        "`define ref_RecordAsInterface_8f428d5_probe_0 input_0",
-        "`define ref_RecordAsInterface_8f428d5_probe_1 input_1"
+        s"`define ref_${moduleName}_probe_0 input_0",
+        s"`define ref_${moduleName}_probe_1 input_1"
       )
 
     test("Record.elements returns declared fields in order with correct name, isFlipped and dataType"):

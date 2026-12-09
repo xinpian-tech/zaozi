@@ -92,7 +92,11 @@ given VerilogWrapperApi:
       using Arena,
       Context
     ): Unit =
-      BaseGeneratorHelper.dumpMlirbc(wrapper.moduleName(parameter)) {
+      BaseGeneratorHelper.dumpMlirbc(
+        wrapper.moduleName(parameter),
+        wrapper,
+        wrapper.moduleParameter(parameter)
+      ) {
         val declaredLayers  = wrapper.layers(parameter)
         val io              = wrapper.interface(parameter)
         val probe           = wrapper.probe(parameter)

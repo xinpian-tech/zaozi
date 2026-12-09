@@ -165,8 +165,13 @@ object BaseGeneratorHelper:
         private[zaozi] val _tpe   = probeTpe
         private[zaozi] val _refer = probeWire.operation.getResult(0)
 
-  def dumpMlirbc(moduleName: String)(createModule: (Arena, Context, Circuit) ?=> Unit): Unit =
-    Elaborate.generate(moduleName)(file => writeMlirbc(moduleName, file)(createModule))
+  private[default] def dumpMlirbc(
+    moduleName:        String,
+    owner:             AnyRef,
+    hardwareParameter: ujson.Value
+  )(createModule:      (Arena, Context, Circuit) ?=> Unit
+  ): Unit =
+    Elaborate.generate(moduleName, owner, hardwareParameter)(file => writeMlirbc(moduleName, file)(createModule))
 
   private[default] def writeMlirbc(moduleName: String, file: os.Path)(createModule: (Arena, Context, Circuit) ?=> Unit)
     : Unit =

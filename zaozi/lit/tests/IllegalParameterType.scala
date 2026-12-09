@@ -12,6 +12,7 @@ import java.lang.foreign.Arena
 
 // ERROR: PassthroughParameterA should be a case class
 class PassthroughParameterA(val width: Int) extends Parameter
+given upickle.default.Writer[PassthroughParameterA] = upickle.default.writer[Int].comap(_.width)
 
 class PassthroughLayersA(parameter: PassthroughParameterA) extends LayerInterface(parameter):
   def layers = Seq.empty
@@ -29,6 +30,7 @@ object PassthroughA extends Generator[PassthroughParameterA, PassthroughLayersA,
 
 // ERROR: Multiple parameter lists not supported
 case class PassthroughParameterB(width: Int)() extends Parameter
+given upickle.default.Writer[PassthroughParameterB] = upickle.default.writer[Int].comap(_.width)
 
 class PassthroughLayersB(parameter: PassthroughParameterB) extends LayerInterface(parameter)
 
