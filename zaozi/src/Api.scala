@@ -164,7 +164,9 @@ trait Generator[PARAM <: Parameter, L <: LayerInterface[PARAM], I <: HWInterface
 
   def main(args: Array[String]): Unit
 
-abstract class VerilogParameter extends Product
+abstract class VerilogParameter extends Product:
+  private[zaozi] final def namedValues: Vector[(String, Any)] =
+    productElementNames.zip(productIterator).toVector.sortBy(_._1)
 
 trait VerilogWrapper[
   PARAM <: Parameter,
@@ -182,7 +184,7 @@ trait VerilogWrapper[
 
   // ensure that the moduleName is unique for each verilog parameter
   def moduleName(parameter: PARAM): String =
-    s"${verilogModuleName(parameter)}_${verilogParameter(parameter).hashCode.toHexString}"
+    s"${verilogModuleName(parameter)}_${verilogParameter(parameter).namedValues.hashCode.toHexString}"
 
   def verilogParameter(parameter: PARAM): V
 
@@ -207,18 +209,6 @@ trait GeneratorApi:
       Context,
       Circuit
     ): Unit
-
-    private[zaozi] def instance(
-      parameter: PARAM
-    )(
-      using Arena,
-      Context,
-      Block,
-      sourcecode.File,
-      sourcecode.Line,
-      sourcecode.Name.Machine,
-      InstanceContext
-    ): Instance[I, P]
 
     def instantiate(
       parameter: PARAM
@@ -254,18 +244,6 @@ trait VerilogWrapperApi:
     V <: VerilogParameter
   ](wrapper: VerilogWrapper[PARAM, L, I, P, V]
   )
-    private[zaozi] def instance(
-      parameter: PARAM
-    )(
-      using Arena,
-      Context,
-      Block,
-      sourcecode.File,
-      sourcecode.Line,
-      sourcecode.Name.Machine,
-      InstanceContext
-    ): Instance[I, P]
-
     def instantiate(
       parameter: PARAM
     )(

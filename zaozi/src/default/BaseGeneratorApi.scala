@@ -57,7 +57,7 @@ import org.llvm.circt.scalalib.capi.dialect.verif.{given_DialectApi as given_Ver
 import org.llvm.mlir.scalalib.capi.ir.{given_ContextApi, ContextApi}
 
 object BaseGeneratorHelper:
-  def createInstance[
+  private[default] def createInstance[
     PARAM <: Parameter,
     L <: LayerInterface[PARAM],
     I <: HWInterface[PARAM],
