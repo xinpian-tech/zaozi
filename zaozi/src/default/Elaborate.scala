@@ -8,9 +8,11 @@ import scala.collection.immutable.SortedMap
 import scala.collection.mutable
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.Duration
+import scala.util.DynamicVariable
 import scala.util.control.NonFatal
 
 import me.jiuyang.zaozi.*
+import org.llvm.circt.scalalib.dialect.firrtl.ModuleDefinitions
 
 object Elaborate:
   /** Bytecode files in the caller's output directory, indexed by circuit name. */
@@ -18,6 +20,12 @@ object Elaborate:
 
   private final case class Definition(name: String, owner: AnyRef, hardwareParameter: ujson.Value):
     override def toString: String = s"generator ${owner.getClass.getName.stripSuffix("$")}($hardwareParameter)"
+
+  private[default] val unitDefinitions = new DynamicVariable[Option[ModuleDefinitions]](None)
+
+  /** Registers nested native generators with the enclosing elaboration unit. */
+  private[jiuyang] def withDefinitions[A](definitions: ModuleDefinitions)(body: => A): A =
+    unitDefinitions.withValue(Some(definitions))(body)
 
   private val current         = new ThreadLocal[Session]
   private def outputDirectory = os.Path(sys.env.getOrElse("ZAOZI_OUTDIR", ""), os.pwd)
