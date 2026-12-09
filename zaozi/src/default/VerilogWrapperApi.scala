@@ -110,7 +110,7 @@ given VerilogWrapperApi:
         paramsMap
       )
       extmodule.appendToCircuit()
-      BaseGeneratorHelper.declareLayers(declaredLayers, summon[Circuit].block)
+      summon[Circuit].declareLayers()
 
     def instance(
       parameter: PARAM

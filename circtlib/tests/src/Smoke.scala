@@ -11,6 +11,7 @@ import org.llvm.circt.scalalib.capi.dialect.firrtl.{
   FirrtlBundleFieldApi,
   FirrtlConvention,
   FirrtlEventControl,
+  FirrtlLayerConvention,
   FirrtlNameKind,
   TypeApi as FirrtlTypeApi
 }
@@ -147,6 +148,98 @@ object Smoke extends TestSuite:
           assert(count("""firrtl\.option @Platform""") == 1)
           assert(count("""firrtl\.option_case @FPGA""") == 1)
           assert(count("""firrtl\.option_case @ASIC""") == 1)
+          assert(summon[MlirModule].getOperation.verify)
+        test("Layer normalization, inheritance, and declaration"):
+          val api          = summon[FirrtlBundleFieldApi]
+          given MlirModule = summon[MlirModuleApi].moduleCreateEmpty(unknownLocation)
+          given Circuit    = summon[CircuitApi].op("Top")
+          summon[Circuit].appendToModule()
+
+          // Pre-declare @A as inline; declareLayers must preserve it and nest new children under it.
+          val existingA = summon[LayerApi].op("A", unknownLocation, FirrtlLayerConvention.Inline)
+          summon[Circuit].block.appendOwnedOperation(existingA.operation)
+
+          def inst(
+            module: String,
+            name:   String,
+            layers: Seq[Seq[String]]
+          )(
+            using Block
+          ): Unit =
+            summon[InstanceApi]
+              .op(module, name, FirrtlNameKind.Interesting, unknownLocation, Seq.empty, layers)
+              .operation
+              .appendToBlock()
+
+          // Module starts with redundant ancestor Seq("Z") alongside Seq("Z", "Sub") and out-of-order layers.
+          val top = summon[ModuleApi].op(
+            "Top",
+            unknownLocation,
+            FirrtlConvention.Scalarized,
+            Seq((api.createFirrtlBundleField("cond", true, 1.getUInt), unknownLocation)),
+            Seq(Seq("Z"), Seq("Z", "Sub"), Seq("B", "Trace"), Seq("Z", "Sub"))
+          )
+          locally:
+            given Block = top.block
+            // Direct instance requires A/Trace (not satisfied by any layerblock).
+            inst("DirectChild", "direct", Seq(Seq("A", "Trace"), Seq("A")))
+            // Instance inside firrtl.when requires WhenLayer.
+            val whenOp  = summon[WhenApi].op(top.getIO(0), unknownLocation)
+            whenOp.operation.appendToBlock()
+            locally:
+              given Block = whenOp.condBlock
+              inst("WhenChild", "inWhen", Seq(Seq("WhenLayer")))
+            // Instance inside firrtl.layerblock @OnlyBlock requiring @OnlyBlock must NOT propagate @OnlyBlock to Top,
+            // while an instance inside @OnlyBlock requiring @CrossLayer MUST propagate @CrossLayer to Top.
+            val lb = summon[LayerBlockApi].op(Seq("OnlyBlock"), unknownLocation)
+            lb.operation.appendToBlock()
+            locally:
+              given Block  = lb.block
+              inst("SatisfiedChild", "sat", Seq(Seq("OnlyBlock")))
+              inst("CrossChild", "cross", Seq(Seq("OnlyBlock"), Seq("CrossLayer")))
+              val nestedLb = summon[LayerBlockApi].op(Seq("OnlyBlock", "Inner"), unknownLocation)
+              nestedLb.operation.appendToBlock()
+              locally:
+                given Block = nestedLb.block
+                inst("NestedSat", "nestedSat", Seq(Seq("OnlyBlock"), Seq("OnlyBlock", "Inner")))
+
+          val inherited = top.inheritInstanceLayers()
+          assert(
+            inherited == Vector(
+              Vector("A", "Trace"),
+              Vector("B", "Trace"),
+              Vector("CrossLayer"),
+              Vector("WhenLayer"),
+              Vector("Z", "Sub")
+            )
+          )
+          top.appendToCircuit()
+
+          summon[Circuit].declareInstantiatedModules()
+          summon[Circuit].declareLayers()
+          summon[Circuit].declareLayers()
+
+          val out                    = StringBuilder()
+          summon[MlirModule].getOperation.print(out ++= _)
+          val ir                     = out.toString
+          def count(pattern: String) = pattern.r.findAllIn(ir).size
+          // Existing inline @A preserved, @Trace nested under both @A and @B, and @OnlyBlock::@Inner declared from layerblocks.
+          assert(count("""firrtl\.layer @A inline""") == 1)
+          assert(count("""firrtl\.layer @B bind""") == 1)
+          assert(count("""firrtl\.layer @Trace bind""") == 2)
+          assert(count("""firrtl\.layer @OnlyBlock bind""") == 1)
+          assert(count("""firrtl\.layer @Inner bind""") == 1)
+          assert(count("""firrtl\.layer @CrossLayer bind""") == 1)
+          assert(count("""firrtl\.layer @WhenLayer bind""") == 1)
+          assert(count("""firrtl\.layer @Z bind""") == 1)
+          assert(count("""firrtl\.layer @Sub bind""") == 1)
+          // Deterministic order: @B before @CrossLayer before @OnlyBlock before @WhenLayer before @Z.
+          assert(
+            ir.indexOf("firrtl.layer @B ") < ir.indexOf("firrtl.layer @CrossLayer "),
+            ir.indexOf("firrtl.layer @CrossLayer ") < ir.indexOf("firrtl.layer @OnlyBlock "),
+            ir.indexOf("firrtl.layer @OnlyBlock ") < ir.indexOf("firrtl.layer @WhenLayer "),
+            ir.indexOf("firrtl.layer @WhenLayer ") < ir.indexOf("firrtl.layer @Z ")
+          )
           assert(summon[MlirModule].getOperation.verify)
         test("Create CirctModule"):
           val api = summon[FirrtlBundleFieldApi]

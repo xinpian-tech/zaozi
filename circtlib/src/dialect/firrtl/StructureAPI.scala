@@ -35,6 +35,15 @@ trait CircuitApi extends HasOperation[Circuit]:
       using Arena,
       Context
     ): Unit
+
+    /** Declares any missing FIRRTL layers referenced by modules and layerblocks in the circuit, in sorted hierarchy
+      * order. Existing layer declarations are preserved.
+      */
+    def declareLayers(
+    )(
+      using Arena,
+      Context
+    ): Unit
 end CircuitApi
 
 class Class(val _operation: Operation)
@@ -100,6 +109,15 @@ trait ModuleApi extends HasOperation[Module]:
   ): Module
 
   extension (m: Module)
+    /** Enables the layers required by instances in this module that are not satisfied by an enclosing layerblock, and
+      * returns the module's resulting leaf paths.
+      */
+    def inheritInstanceLayers(
+    )(
+      using Arena,
+      Context
+    ): Vector[Vector[String]]
+
     inline def block(
       using Arena
     ): Block
