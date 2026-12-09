@@ -67,52 +67,7 @@ given VerilogWrapperApi:
     V <: VerilogParameter
   ](wrapper: VerilogWrapper[PARAM, L, I, P, V]
   )
-    private def appendExtModule(
-      parameter: PARAM
-    )(
-      using Arena,
-      Context,
-      Circuit
-    ): Unit =
-      val declaredLayers  = wrapper.layers(parameter)
-      val io              = wrapper.interface(parameter)
-      val probe           = wrapper.probe(parameter)
-      val unknownLocation = summon[LocationApi].locationUnknownGet
-      val ioNumFields     = io.toMlirType.getBundleNumFields.toInt
-      val probeNumFields  = probe.toMlirType.getBundleNumFields.toInt
-      val bfs             =
-        Seq.tabulate(ioNumFields)(io.toMlirType.getBundleFieldByIndex) ++
-          Seq.tabulate(probeNumFields)(probe.toMlirType.getBundleFieldByIndex)
-      val verilogParams   = wrapper.verilogParameter(parameter)
-      val paramsMap       = verilogParams.productElementNames
-        .zip(verilogParams.productIterator)
-        .collect:
-          case (name, value) =>
-            value match
-              case str:  String  => (name, str)
-              case int:  BigInt  => (name, int)
-              case int:  Int     => (name, BigInt(int))
-              case lng:  Long    => (name, BigInt(lng))
-              case dbl:  Double  => (name, dbl)
-              case bool: Boolean => (name, bool)
-              case _ =>
-                throw new IllegalArgumentException(
-                  s"Invalid Verilog parameter type for '$name': ${value.getClass.getName}. Only String, BigInt, Int, Long, Double, and Boolean are supported."
-                )
-        .toSeq
-      val extmodule       = summon[ExtModuleApi].op(
-        wrapper.moduleName(parameter),
-        wrapper.verilogModuleName(parameter),
-        unknownLocation,
-        FirrtlConvention.Scalarized,
-        bfs.map(i => (i, unknownLocation)), // TODO: record location for Bundle?
-        declaredLayers.nameHierarchies,
-        paramsMap
-      )
-      extmodule.appendToCircuit()
-      summon[Circuit].declareLayers()
-
-    def instance(
+    def instantiate(
       parameter: PARAM
     )(
       using Arena,
@@ -123,6 +78,7 @@ given VerilogWrapperApi:
       sourcecode.Name.Machine,
       InstanceContext
     ): Instance[I, P] =
+      wrapper.dumpMlirbc(parameter)
       BaseGeneratorHelper.createInstance(
         wrapper.moduleName(parameter),
         wrapper.interface(parameter),
@@ -136,20 +92,41 @@ given VerilogWrapperApi:
       using Arena,
       Context
     ): Unit =
-      BaseGeneratorHelper.dumpMlirbc(wrapper.moduleName(parameter)) { wrapper.appendExtModule(parameter) }
-
-    def instantiate(
-      parameter: PARAM
-    )(
-      using Arena,
-      Context,
-      Block,
-      sourcecode.File,
-      sourcecode.Line,
-      sourcecode.Name.Machine,
-      InstanceContext
-    ): Instance[I, P] =
-      wrapper.dumpMlirbc(parameter)
-      wrapper.instance(parameter)
+      BaseGeneratorHelper.dumpMlirbc(wrapper.moduleName(parameter)) {
+        val declaredLayers  = wrapper.layers(parameter)
+        val io              = wrapper.interface(parameter)
+        val probe           = wrapper.probe(parameter)
+        val unknownLocation = summon[LocationApi].locationUnknownGet
+        val ioNumFields     = io.toMlirType.getBundleNumFields.toInt
+        val probeNumFields  = probe.toMlirType.getBundleNumFields.toInt
+        val bfs             =
+          Seq.tabulate(ioNumFields)(io.toMlirType.getBundleFieldByIndex) ++
+            Seq.tabulate(probeNumFields)(probe.toMlirType.getBundleFieldByIndex)
+        val parameters      = wrapper.verilogParameter(parameter).namedValues.map { (name, value) =>
+          value match
+            case str:  String  => (name, str)
+            case int:  BigInt  => (name, int)
+            case int:  Int     => (name, BigInt(int))
+            case lng:  Long    => (name, BigInt(lng))
+            case dbl:  Double  => (name, dbl)
+            case bool: Boolean => (name, bool)
+            case _ =>
+              throw new IllegalArgumentException(
+                s"Invalid Verilog parameter type for '$name': ${value.getClass.getName}. Only String, BigInt, Int, Long, Double, and Boolean are supported."
+              )
+        }
+        summon[ExtModuleApi]
+          .op(
+            wrapper.moduleName(parameter),
+            wrapper.verilogModuleName(parameter),
+            unknownLocation,
+            FirrtlConvention.Scalarized,
+            bfs.map(i => (i, unknownLocation)), // TODO: record location for Bundle?
+            declaredLayers.nameHierarchies,
+            parameters
+          )
+          .appendToCircuit()
+        summon[Circuit].declareLayers()
+      }
 
 end given

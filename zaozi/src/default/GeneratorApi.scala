@@ -26,10 +26,8 @@ import org.llvm.circt.scalalib.capi.dialect.verif.{
 }
 import org.llvm.circt.scalalib.dialect.firrtl.operation.given
 import org.llvm.circt.scalalib.dialect.firrtl.operation.{
-  given_CircuitApi,
   given_ModuleApi,
   Circuit,
-  CircuitApi,
   InstanceApi,
   ModuleApi,
   OpenSubfieldApi,
@@ -130,7 +128,7 @@ given GeneratorApi:
       generator.architecture(parameter)
       summon[Circuit].declareLayers()
 
-    def instance(
+    def instantiate(
       parameter: PARAM
     )(
       using Arena,
@@ -141,6 +139,7 @@ given GeneratorApi:
       sourcecode.Name.Machine,
       InstanceContext
     ): Instance[I, P] =
+      generator.dumpMlirbc(parameter)
       BaseGeneratorHelper.createInstance(
         generator.moduleName(parameter),
         generator.interface(parameter),
@@ -155,20 +154,6 @@ given GeneratorApi:
       Context
     ): Unit =
       BaseGeneratorHelper.dumpMlirbc(generator.moduleName(parameter)) { generator.appendModule(parameter) }
-
-    def instantiate(
-      parameter: PARAM
-    )(
-      using Arena,
-      Context,
-      Block,
-      sourcecode.File,
-      sourcecode.Line,
-      sourcecode.Name.Machine,
-      InstanceContext
-    ): Instance[I, P] =
-      generator.dumpMlirbc(parameter)
-      generator.instance(parameter)
 
     private def configImpl(
       parameter:  PARAM,
