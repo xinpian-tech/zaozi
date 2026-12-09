@@ -105,12 +105,12 @@ The `moduleName` is also a method of the generator rather than a plain text fiel
 
 ```scala
 override def moduleName(parameter: PARAM): String =
-  s"${this.getClass.getSimpleName.stripSuffix("$")}_${parameter.hashCode.toHexString}"
+  s"${this.getClass.getSimpleName.stripSuffix("$")}_${moduleParameter(parameter).hashCode.toHexString}"
 ```
 
 ## Instantiation
 
-We invoke the `instantiate` method to create a module instance. Within one elaboration, instances with the same module name share a single module definition.
+Call `instantiate` on a generator or Verilog wrapper to place a child. Wire its ports through the returned `Instance`. Within an elaboration, instances of the same generator and hardware parameter share one definition per module name. Conflicting definitions of a name raise an error.
 
 ```scala
 val sub1 = Subtractor.instantiate(SubtractorParameter(parameter.width))

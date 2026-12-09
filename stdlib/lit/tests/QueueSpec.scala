@@ -5,7 +5,7 @@
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
 // RUN: %{test} config %t.dir/config.json --width 16 --asyncReset false
 // RUN: cd %t.dir && %{test} design %t.dir/config.json
-// RUN: firld %t.dir/*.mlirbc --base-circuit DwbbFifoTop_2a94835e --no-mangle | firtool --format=mlir | FileCheck %s
+// RUN: firld %t.dir/*.mlirbc --base-circuit DwbbFifoTop_f791dda4 --no-mangle | firtool --format=mlir | FileCheck %s
 // RUN: rm -rf %t.dir
 
 import me.jiuyang.stdlib.*

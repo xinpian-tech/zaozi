@@ -16,6 +16,9 @@ object Elaborate:
   /** Bytecode files in the caller's output directory, indexed by circuit name. */
   final case class Result(top: String, modules: SortedMap[String, os.Path])
 
+  private final case class Definition(name: String, owner: AnyRef, hardwareParameter: ujson.Value):
+    override def toString: String = s"generator ${owner.getClass.getName.stripSuffix("$")}($hardwareParameter)"
+
   private val current         = new ThreadLocal[Session]
   private def outputDirectory = os.Path(sys.env.getOrElse("ZAOZI_OUTDIR", ""), os.pwd)
 
@@ -24,19 +27,21 @@ object Elaborate:
     parameter: PARAM,
     directory: os.Path = outputDirectory
   ): Result =
-    val top = generator.moduleName(parameter)
+    val top = Definition(generator.moduleName(parameter), generator, generator.moduleParameter(parameter))
     run(top, directory) { file =>
-      BaseGeneratorHelper.writeMlirbc(top, file) { generator.appendModule(parameter) }
+      BaseGeneratorHelper.writeMlirbc(top.name, file) { generator.appendModule(parameter) }
     }
 
-  private[default] def generate(name: String)(write: os.Path => Unit): Unit =
+  private[default] def generate(name: String, owner: AnyRef, hardwareParameter: ujson.Value)(write: os.Path => Unit)
+    : Unit =
+    val definition = Definition(name, owner, hardwareParameter)
     Option(current.get()) match
-      case Some(session) => session.submit(name, write)
+      case Some(session) => session.submit(definition, write)
       case None          =>
-        run(name, outputDirectory)(write)
+        run(definition, outputDirectory)(write)
         ()
 
-  private def run(top: String, directory: os.Path)(write: os.Path => Unit): Result =
+  private def run(top: Definition, directory: os.Path)(write: os.Path => Unit): Result =
     os.makeDir.all(directory)
     val staging = os.temp.dir(dir = directory, prefix = ".zaozi-", deleteOnExit = false)
     try
@@ -47,7 +52,7 @@ object Elaborate:
         val session            = new Session(directory, staging)
         session.submit(top, write)
         session.awaitCompletion()
-        Result(top, SortedMap.from(session.files))
+        Result(top.name, session.files)
       finally pool.shutdown()
     finally os.remove.all(staging)
 
@@ -56,7 +61,8 @@ object Elaborate:
     staging:   os.Path
   )(
     using ExecutionContext):
-    val files           = mutable.Map.empty[String, os.Path]
+    private val modules = mutable.Map.empty[String, (Definition, os.Path)]
+    def files: SortedMap[String, os.Path] = SortedMap.from(modules.view.mapValues(_._2))
     private val tasks   = mutable.Queue.empty[Future[Unit]]
     private var failure = Option.empty[Throwable]
 
@@ -69,18 +75,25 @@ object Elaborate:
       write(temporary)
       Files.move(temporary.toNIO, file.toNIO, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
 
-    def submit(name: String, write: os.Path => Unit): Unit = synchronized {
-      if failure.isEmpty && !files.contains(name) then
-        val file = directory / s"$name.mlirbc"
-        files.update(name, file)
-        tasks.enqueue(Future {
-          try
-            if synchronized(failure.isEmpty) then
-              current.set(this)
-              publish(file, write)
-          catch case error: Throwable => fail(error)
-          finally current.remove()
-        })
+    def submit(definition: Definition, write: os.Path => Unit): Unit = synchronized {
+      if failure.isEmpty then
+        modules.get(definition.name) match
+          case Some((first, _)) =>
+            require(
+              (first.owner eq definition.owner) && first.hardwareParameter == definition.hardwareParameter,
+              s"FIRRTL module '${definition.name}' is defined by both $first and $definition"
+            )
+          case None             =>
+            val file = directory / s"${definition.name}.mlirbc"
+            modules.update(definition.name, (definition, file))
+            tasks.enqueue(Future {
+              try
+                if synchronized(failure.isEmpty) then
+                  current.set(this)
+                  publish(file, write)
+              catch case error: Throwable => fail(error)
+              finally current.remove()
+            })
     }
 
     def awaitCompletion(): Unit =
