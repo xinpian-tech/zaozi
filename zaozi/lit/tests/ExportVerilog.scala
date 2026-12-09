@@ -30,7 +30,7 @@ class PassthroughProbe(parameter: PassthroughParameter)
 
 @generator
 object PassthroughModule extends Generator[PassthroughParameter, PassthroughLayers, PassthroughIO, PassthroughProbe]:
-  // VERILOG-LABEL: module PassthroughModule_e88425e0(
+  // VERILOG-LABEL: module PassthroughModule_6f20a26d(
   def architecture(parameter: PassthroughParameter) =
     // VERILOG-NEXT:   input  [31:0] i,
     // VERILOG-NEXT:   output [31:0] o

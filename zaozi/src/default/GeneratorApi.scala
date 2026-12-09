@@ -153,7 +153,9 @@ given GeneratorApi:
       using Arena,
       Context
     ): Unit =
-      BaseGeneratorHelper.dumpMlirbc(generator.moduleName(parameter)) { generator.appendModule(parameter) }
+      BaseGeneratorHelper.dumpMlirbc(generator.moduleName(parameter), generator, generator.moduleParameter(parameter)) {
+        generator.appendModule(parameter)
+      }
 
     private def configImpl(
       parameter:  PARAM,

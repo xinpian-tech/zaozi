@@ -19,7 +19,7 @@ object BytecodeWriteFailure:
     var calls = 0
 
     def publish(configured: Boolean, fail: Boolean): Unit =
-      Elaborate.generate("probe") { file =>
+      Elaborate.generate("probe", this, ujson.Null) { file =>
         given arena: Arena = Arena.ofConfined()
         try
           given context: Context = summon[ContextApi].contextCreateWithThreading(false)

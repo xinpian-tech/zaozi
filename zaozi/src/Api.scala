@@ -130,7 +130,8 @@ object ResetScope:
     ResetScope(reset, RegResetType.AsyncReset, RegResetPolarity.NegReset)
 end ResetScope
 
-trait Generator[PARAM <: Parameter, L <: LayerInterface[PARAM], I <: HWInterface[PARAM], P <: DVInterface[PARAM, L]]:
+trait Generator[PARAM <: Parameter, L <: LayerInterface[PARAM], I <: HWInterface[PARAM], P <: DVInterface[PARAM, L]](
+  using private[jiuyang] val parameterWriter: upickle.default.Writer[PARAM]):
   /* For traits with self-type annotation that don't want type parameters
      e.g
       trait SomeGenerator:
@@ -142,8 +143,13 @@ trait Generator[PARAM <: Parameter, L <: LayerInterface[PARAM], I <: HWInterface
   type TINTF  = I
   type TPROBE = P
 
+  /** The full parameter of the generated hardware, after any generator-specific simplification. */
+  def moduleParameter(parameter: PARAM): ujson.Value = upickle.default.writeJs(parameter)(
+    using parameterWriter
+  )
+
   def moduleName(parameter: PARAM): String =
-    s"${this.getClass.getSimpleName.stripSuffix("$")}_${parameter.hashCode.toHexString}"
+    s"${this.getClass.getSimpleName.stripSuffix("$")}_${moduleParameter(parameter).hashCode.toHexString}"
 
   def architecture(parameter: PARAM): (
     Arena,
@@ -173,7 +179,9 @@ trait VerilogWrapper[
   L <: LayerInterface[PARAM],
   I <: HWInterface[PARAM],
   P <: DVInterface[PARAM, L],
-  V <: VerilogParameter]:
+  V <: VerilogParameter
+](
+  using private[zaozi] val parameterWriter: upickle.default.Writer[PARAM]):
   type TPARAM  = PARAM
   type TLAYER  = L
   type TINTF   = I
@@ -181,6 +189,11 @@ trait VerilogWrapper[
   type TVPARAM = V
 
   def verilogModuleName(parameter: PARAM): String
+
+  /** The full parameter of the generated hardware, after any generator-specific simplification. */
+  def moduleParameter(parameter: PARAM): ujson.Value = upickle.default.writeJs(parameter)(
+    using parameterWriter
+  )
 
   // ensure that the moduleName is unique for each verilog parameter
   def moduleName(parameter: PARAM): String =
