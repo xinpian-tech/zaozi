@@ -180,6 +180,27 @@ object Smoke extends TestSuite:
               w1.operation.appendToBlock()
               summon[ConnectApi].op(w0.result, w1.result, unknownLocation).operation.appendToBlock()
 
+            test("Attach"):
+              val w0     = summon[WireApi].op(
+                name = "w0",
+                location = unknownLocation,
+                nameKind = FirrtlNameKind.Droppable,
+                tpe = 1.getAnalog
+              )
+              w0.operation.appendToBlock()
+              val w1     = summon[WireApi].op(
+                name = "w1",
+                location = unknownLocation,
+                nameKind = FirrtlNameKind.Droppable,
+                tpe = 1.getAnalog
+              )
+              w1.operation.appendToBlock()
+              val attach = summon[AttachApi].op(Seq(w0.result, w1.result), unknownLocation)
+              attach.operation.appendToBlock()
+              assert(attach.operation.getNumResults == 0)
+              assert(attach.operation.verify)
+              blockCheck("\"firrtl.attach\"(%0, %1) : (!firrtl.analog<1>, !firrtl.analog<1>) -> ()")
+
           test("Structure"):
             test("Instance"):
               summon[InstanceApi]
