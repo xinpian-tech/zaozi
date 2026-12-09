@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: 2025 Jiuyang Liu <liu@jiuyang.me>
 package org.llvm.circt.scalalib.dialect.firrtl.operation
 
+import scala.collection.mutable
+import scala.math.Ordering.Implicits.seqOrdering
+
 import org.llvm.circt.scalalib.capi.dialect.firrtl.{
   FirrtlBundleField,
   FirrtlConvention,
@@ -13,6 +16,7 @@ import org.llvm.circt.scalalib.capi.dialect.firrtl.{
 }
 import org.llvm.mlir.MlirOperation
 import org.llvm.mlir.scalalib.capi.ir.{
+  Attribute,
   Block,
   Context,
   Location,
@@ -29,6 +33,53 @@ import org.llvm.mlir.scalalib.capi.ir.{
 }
 
 import java.lang.foreign.Arena
+
+private def opsIn(
+  first: Operation
+)(
+  using Arena
+): Seq[Operation] =
+  Iterator.iterate(first)(_.getNextInBlock).takeWhile(op => MlirOperation.ptr(op.segment).address != 0).toVector
+
+private def leafLayerPaths(paths: IterableOnce[Seq[String]]): Vector[Vector[String]] =
+  val normalized = paths.iterator.map(_.toVector).filter(_.nonEmpty).toSet
+  val ancestors  = normalized.iterator.flatMap(_.inits.drop(1).filter(_.nonEmpty)).toSet
+  (normalized -- ancestors).toVector.sorted
+
+private def symbolRef(
+  path: Seq[String]
+)(
+  using Arena,
+  Context
+): Attribute =
+  path.head.symbolRefAttrGet(path.tail.map(_.flatSymbolRefAttrGet))
+
+private def symbolRefPath(
+  attr: Attribute
+)(
+  using Arena
+): Vector[String] =
+  attr.symbolRefAttrGetRootReference +: Vector.tabulate(attr.symbolRefAttrGetNumNestedReferences.toInt)(j =>
+    attr.symbolRefAttrGetNestedReference(j).flatSymbolRefAttrGetValue
+  )
+
+private def layerRefs(
+  paths: Seq[Seq[String]]
+)(
+  using Arena,
+  Context
+): Attribute =
+  leafLayerPaths(paths).map(symbolRef).arrayAttrGet
+
+private val instanceKinds = Set("firrtl.instance", "firrtl.instance_choice")
+
+private def layerPaths(
+  op: Operation
+)(
+  using Arena
+): Iterator[Vector[String]] =
+  val refs = op.getInherentAttributeByName("layers")
+  Iterator.tabulate(refs.arrayAttrGetNumElements)(i => symbolRefPath(refs.arrayAttrGetElement(i)))
 
 // Structure
 given CircuitApi with
@@ -79,9 +130,7 @@ given CircuitApi with
       using Arena,
       Context
     ): Unit =
-      def opsIn(first: Operation): Seq[Operation] =
-        Iterator.iterate(first)(_.getNextInBlock).takeWhile(op => MlirOperation.ptr(op.segment).address != 0).toSeq
-      def symbol(op: Operation):   String         = op.getInherentAttributeByName("sym_name").stringAttrGetValue
+      def symbol(op: Operation): String = op.getInherentAttributeByName("sym_name").stringAttrGetValue
       val circuitOps = opsIn(c.block.getFirstOperation)
       val moduleKinds =
         Seq("firrtl.module", "firrtl.extmodule", "firrtl.intmodule", "firrtl.memmodule")
@@ -96,7 +145,7 @@ given CircuitApi with
           op =>
             op.getName.str match
               // Find all instance and create an extmodule for it, which is a placeholder for linking at circt time.
-              case i if i == "firrtl.instance" || i == "firrtl.instance_choice" =>
+              case i if instanceKinds(i) =>
                 val moduleNames: Seq[String] =
                   if i == "firrtl.instance" then
                     Seq(op.getInherentAttributeByName("moduleName").flatSymbolRefAttrGetValue)
@@ -196,7 +245,7 @@ given CircuitApi with
                     )
                   )
                   c.block.appendOwnedOperation(extmoduleOp.operation)
-              case _                                                            => // Do Nothing
+              case _                     => // Do Nothing
             WalkResultEnum.Advance
           ,
           WalkEnum.PreOrder
@@ -214,6 +263,50 @@ given CircuitApi with
             )
           )
         if !declaredOptions.contains(name) then c.block.appendOwnedOperation(option.operation)
+    def declareLayers(
+    )(
+      using Arena,
+      Context
+    ): Unit =
+      val blocks = mutable.Map(Vector.empty[String] -> c.block)
+      def indexLayers(prefix: Vector[String], block: Block): Unit =
+        opsIn(block.getFirstOperation)
+          .filter(_.getName.str == "firrtl.layer")
+          .foreach { op =>
+            val path = prefix :+ op.getInherentAttributeByName("sym_name").stringAttrGetValue
+            blocks(path) = op.getFirstRegion.getFirstBlock
+            indexLayers(path, blocks(path))
+          }
+      indexLayers(Vector.empty, c.block)
+
+      val moduleKinds = Set("firrtl.module", "firrtl.extmodule", "firrtl.intmodule", "firrtl.memmodule")
+      val required    = mutable.Set.empty[Vector[String]]
+      opsIn(c.block.getFirstOperation)
+        .filter(op => moduleKinds(op.getName.str))
+        .foreach { mod =>
+          required ++= layerPaths(mod)
+          mod.walk(
+            op =>
+              if op.getName.str == "firrtl.layerblock" then
+                required += symbolRefPath(op.getInherentAttributeByName("layerName"))
+              WalkResultEnum.Advance
+            ,
+            WalkEnum.PreOrder
+          )
+        }
+
+      val loc = summon[LocationApi].locationUnknownGet
+      required.iterator
+        .flatMap(_.inits.filter(_.nonEmpty))
+        .toVector
+        .distinct
+        .sorted
+        .foreach { path =>
+          if !blocks.contains(path) then
+            val layer = summon[LayerApi].op(path.last, loc, FirrtlLayerConvention.Bind)
+            blocks(path.init).appendOwnedOperation(layer.operation)
+            blocks(path) = layer.block
+        }
   extension (ref: Circuit) def operation: Operation = ref._operation
 end given
 
@@ -269,10 +362,7 @@ given ExtModuleApi with
         regionBlockTypeLocations = Seq(Seq.empty),
         namedAttributes =
           val namedAttributeApi = summon[NamedAttributeApi]
-          val layersAttr        =
-            layers
-              .map(path => path.reverse.last.symbolRefAttrGet(path.drop(1).map(_.flatSymbolRefAttrGet)))
-              .arrayAttrGet
+          val layersAttr        = layerRefs(layers)
           Seq(
             // ::mlir::StringAttr
             namedAttributeApi.namedAttributeGet(
@@ -432,14 +522,44 @@ given ModuleApi with
           // ::mlir::ArrayAttr
           namedAttributeApi.namedAttributeGet(
             "layers".identifierGet,
-            layers
-              .map(path => path.reverse.last.symbolRefAttrGet(path.drop(1).map(_.flatSymbolRefAttrGet)))
-              .arrayAttrGet
+            layerRefs(layers)
           )
         )
     )
   )
   extension (ref: Module)
+    def inheritInstanceLayers(
+    )(
+      using Arena,
+      Context
+    ): Vector[Vector[String]] =
+      val moduleAddr = MlirOperation.ptr(ref.operation.segment).address
+      val required   = mutable.Set.from(layerPaths(ref.operation))
+      def enclosingLayers(op: Operation): Set[Vector[String]] =
+        val enabled = mutable.Set.empty[Vector[String]]
+        var parent  = op.getParentOperation
+        while
+          val addr = MlirOperation.ptr(parent.segment).address
+          addr != 0 && addr != moduleAddr
+        do
+          if parent.getName.str == "firrtl.layerblock" then
+            enabled ++= symbolRefPath(parent.getInherentAttributeByName("layerName")).inits.filter(_.nonEmpty)
+          parent = parent.getParentOperation
+        enabled.toSet
+
+      ref.operation.walk(
+        op =>
+          if instanceKinds(op.getName.str) then
+            val satisfied = enclosingLayers(op)
+            required ++= layerPaths(op).filterNot(satisfied)
+          WalkResultEnum.Advance
+        ,
+        WalkEnum.PreOrder
+      )
+      val leaves = leafLayerPaths(required)
+      ref.operation.setInherentAttributeByName("layers", layerRefs(leaves))
+      leaves
+
     inline def block(
       using Arena
     ): Block = operation.getFirstRegion.getFirstBlock
@@ -595,9 +715,7 @@ given InstanceApi with
             // ::mlir::ArrayAttr
             namedAttributeApi.namedAttributeGet(
               "layers".identifierGet,
-              layers
-                .map(path => path.reverse.last.symbolRefAttrGet(path.drop(1).map(_.flatSymbolRefAttrGet)))
-                .arrayAttrGet
+              layerRefs(layers)
             )
             // ::mlir::UnitAttr
             // namedAttributeApi.namedAttributeGet("lowerToBind".identifierGet, ???),
@@ -674,9 +792,7 @@ given InstanceChoiceApi with
             // ::mlir::ArrayAttr
             namedAttributeApi.namedAttributeGet(
               "layers".identifierGet,
-              layers
-                .map(path => path.reverse.last.symbolRefAttrGet(path.drop(1).map(_.flatSymbolRefAttrGet)))
-                .arrayAttrGet
+              layerRefs(layers)
             )
           )
         ,
@@ -898,7 +1014,7 @@ given LayerBlockApi with
             // ::mlir::SymbolRefAttr
             namedAttributeApi.namedAttributeGet(
               "layerName".identifierGet,
-              layerPath.reverse.last.symbolRefAttrGet(layerPath.drop(1).map(_.flatSymbolRefAttrGet))
+              symbolRef(layerPath)
             )
           )
       )

@@ -128,7 +128,7 @@ given GeneratorApi:
       given InstanceContext   = new InstanceContext
       given L                 = layerInterface
       generator.architecture(parameter)
-      BaseGeneratorHelper.declareLayers(layerInterface, summon[Circuit].block)
+      summon[Circuit].declareLayers()
 
     def instance(
       parameter: PARAM

@@ -11,7 +11,6 @@ import org.llvm.circt.scalalib.capi.dialect.firrtl.{
   given_FirrtlBundleFieldApi,
   given_FirrtlDirectionApi,
   given_TypeApi,
-  FirrtlLayerConvention,
   FirrtlNameKind
 }
 import org.llvm.circt.scalalib.dialect.firrtl.operation.given
@@ -19,7 +18,6 @@ import org.llvm.circt.scalalib.dialect.firrtl.operation.{
   given_CircuitApi,
   given_InstanceApi,
   given_InstanceChoiceApi,
-  given_LayerApi,
   given_OpenSubfieldApi,
   given_RefDefineApi,
   given_WireApi,
@@ -27,7 +25,6 @@ import org.llvm.circt.scalalib.dialect.firrtl.operation.{
   CircuitApi,
   InstanceApi,
   InstanceChoiceApi,
-  LayerApi,
   OpenSubfieldApi,
   RefDefineApi,
   WireApi
@@ -60,19 +57,6 @@ import org.llvm.circt.scalalib.capi.dialect.verif.{given_DialectApi as given_Ver
 import org.llvm.mlir.scalalib.capi.ir.{given_ContextApi, ContextApi}
 
 object BaseGeneratorHelper:
-  private[default] def declareLayers(
-    layers: Seq[LayerTree],
-    parent: Block
-  )(
-    using Arena,
-    Context
-  ): Unit =
-    layers.foreach: layer =>
-      val declaration =
-        summon[LayerApi].op(layer.name, summon[LocationApi].locationUnknownGet, FirrtlLayerConvention.Bind)
-      parent.appendOwnedOperation(declaration.operation)
-      declareLayers(layer.children, declaration.block)
-
   def createInstance[
     PARAM <: Parameter,
     L <: LayerInterface[PARAM],
