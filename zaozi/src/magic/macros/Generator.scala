@@ -18,27 +18,15 @@ class generator extends MacroAnnotation:
       case ClassDef(name, constr, parents, selfOpt, body)
           // a bit of dirty but quotes does not expose the SingletonTypeTree
           if selfOpt.exists(_.tpt.toString().startsWith("SingletonTypeTree")) =>
-        val objSym                                = definition.symbol
-        val (tptParam, tptL, tptI, tptP, tptVOpt) = parents
-          .map(parent =>
-            parent match
-              case Applied(
-                    TypeIdent("Generator"),
-                    List(param: TypeTree, l: TypeTree, i: TypeTree, p: TypeTree)
-                  ) =>
-                Some(param, l, i, p, None)
-              case Applied(
-                    TypeIdent("VerilogWrapper"),
-                    List(param: TypeTree, l: TypeTree, i: TypeTree, p: TypeTree, v: TypeTree)
-                  ) =>
-                Some(param, l, i, p, Some(v))
-              case _ => None
-          )
-          .flatten
-          .headOption
-          .getOrElse {
-            report.errorAndAbort("@generator object should extends trait Generator or VerilogWrapper")
+        val objSym                       = definition.symbol
+        val (tptParam, tptL, tptI, tptP) = List(
+          TypeRepr.of[me.jiuyang.zaozi.Generator[?, ?, ?, ?]],
+          TypeRepr.of[me.jiuyang.zaozi.VerilogWrapper[?, ?, ?, ?, ?]]
+        ).map(base => objSym.typeRef.baseType(base.typeSymbol))
+          .collectFirst { case AppliedType(_, param :: layers :: io :: probe :: _) =>
+            (Inferred(param), Inferred(layers), Inferred(io), Inferred(probe))
           }
+          .getOrElse(report.errorAndAbort("@generator requires a Generator or VerilogWrapper"))
 
         def makeInterfaceDef(symbolName: String, resultType: TypeTree) = DefDef(
           Symbol.newMethod(
@@ -52,7 +40,7 @@ class generator extends MacroAnnotation:
         )
 
         def parseParameterDef =
-          val tpsParam     = tptParam.symbol
+          val tpsParam     = tptParam.tpe.typeSymbol
           val paramCompObj = tpsParam.companionClass
           if (
             !(tptParam.tpe <:< TypeRepr.of[java.io.Serializable]
