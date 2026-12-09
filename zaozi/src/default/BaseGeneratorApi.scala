@@ -73,7 +73,7 @@ object BaseGeneratorHelper:
       parent.appendOwnedOperation(declaration.operation)
       declareLayers(layer.children, declaration.block)
 
-  def createInstance[
+  private[default] def createInstance[
     PARAM <: Parameter,
     L <: LayerInterface[PARAM],
     I <: HWInterface[PARAM],
