@@ -101,11 +101,12 @@ final case class ReplayManifest(
 
 /** Parser & FAME OM reconciler for Xilinx Vivado `.ll` (Logic Allocation) files. */
 object LogicAllocationParser:
+  // Supports both Vivado Revision 4 multi-SLR format (`SLR1 0`) and legacy `SLR=1` format
   private val KeyValLine  =
-    """(?i)^Bit\s+(\d+)\s+0x([0-9a-f]+)\s+(\d+)(?:\s+SLR=(\d+))?\s+Block=(\S+)\s+Latch=(\S+)\s+(?:Ram=\S+\s+)?Net=(\S+)(.*)$""".r
+    """(?i)^Bit\s+(\d+)\s+0x([0-9a-f]+)\s+(\d+)(?:\s+(?:SLR=(\d+)|SLR(\d+)\s+\d+))?\s+Block=(\S+)\s+Latch=(\S+)\s+(?:Ram=\S+\s+)?Net=(\S+)(.*)$""".r
   private val BracketLine =
     """(?i)^Bit\s+(\d+)\s+(?:0x)?([0-9a-f]+)\s+(\d+)\s+\[\s*([^\]]+?)\s*\](.*)$""".r
-  private val BitSuffixRe = """^(.+?)(?:_reg)?(?:\[(\d+)\])?(?:_Q|_i_1)?$""".r
+  private val BitSuffixRe = """^(.+?)(?:_reg(?:_n_0)?)?(?:\[(\d+)\])?(?:_Q|_i_1)?$""".r
 
   /** Parses Vivado `.ll` text into typed [[LlBitEntry]] records (ignores header/comment lines). */
   def parse(llText: String): Vector[LlBitEntry] =
@@ -116,8 +117,8 @@ object LogicAllocationParser:
         !line.startsWith("Info")
       then
         line match
-          case KeyValLine(bitOff, frameHex, frameOff, slrOpt, block, latch, net, tail) =>
-            val slr = Option(slrOpt).map(_.toInt).getOrElse(0)
+          case KeyValLine(bitOff, frameHex, frameOff, slrEqOpt, slrSpaceOpt, block, latch, net, tail) =>
+            val slr = Option(slrEqOpt).orElse(Option(slrSpaceOpt)).map(_.toInt).getOrElse(0)
             val inv = tail.toLowerCase.contains("invert=1") || tail.toLowerCase.contains("inverted")
             out += LlBitEntry(
               bitOffset = bitOff.toLong,
@@ -129,7 +130,7 @@ object LogicAllocationParser:
               rawNetPath = net,
               inverted = inv
             )
-          case BracketLine(bitOff, frameHex, frameOff, net, tail)                      =>
+          case BracketLine(bitOff, frameHex, frameOff, net, tail)                                     =>
             val inv = tail.toLowerCase.contains("invert=1") || tail.toLowerCase.contains("inverted")
             out += LlBitEntry(
               bitOffset = bitOff.toLong,
@@ -141,7 +142,7 @@ object LogicAllocationParser:
               rawNetPath = net.trim,
               inverted = inv
             )
-          case _                                                                       => ()
+          case _                                                                                      => ()
     out.result()
 
   /** Normalizes a Vivado `.ll` net path (e.g. `target/dut/pipe_reg[7]`) into `(suffixSegments, baseRegName, bitIdx)`.
@@ -220,6 +221,14 @@ object IcapFrameDecoder:
   /** UltraScale+ configuration frame length per UG570: 93 × 32-bit words (2,976 bits / 372 bytes). */
   val UltraScalePlusFrameWords: Int = 93
 
+  /** UltraScale+ `ICAPE3` random-FAR `FDRO` readback lead-in words (1 dummy frame of 93 words + 27 pad/pipeline words,
+    * verified on `xcvu13p-fhgb2104-2-e` silicon).
+    */
+  val UltraScalePlusDummyPadWords: Int = 120
+
+  /** Total words to read per random-FAR `FDRO` command (`120` dummy/pad + `93` data + `7` margin = `220`). */
+  val UltraScalePlusRandomReadWords: Int = 220
+
   // UG570 UltraScale+ configuration packet constants (pre-SelectMAP bit-swap)
   val WordDummy:      Int = 0xffffffff
   val WordSync:       Int = 0xaa995566
@@ -265,8 +274,8 @@ object IcapFrameDecoder:
     raw += WordNoop
     raw += WordNoop
 
-    // Read each target FAR frame (1 dummy pipeline frame + 1 data frame = 2 * 93 words per random FAR)
-    val wordsPerRandomRead = UltraScalePlusFrameWords * 2
+    // Read each target FAR frame (1 dummy pipeline frame + 27 UltraScale+ pad words + 1 data frame = 220 words)
+    val wordsPerRandomRead = UltraScalePlusRandomReadWords
     val type2ReadHeader    = 0x48000000 | (wordsPerRandomRead & 0x07ffffff)
     for frame <- plan.farFrames do
       raw += WordWriteFar
@@ -289,16 +298,35 @@ object IcapFrameDecoder:
     raw += WordNoop
     raw.result().map(selectMapBitSwap)
 
+  /** Extracts the 93-word payload configuration frame from a raw UltraScale+ `ICAPE3` random-FAR `FDRO` capture burst
+    * (skipping leading ICAP status words and the 120-word dummy+pad lead-in verified on VU13P silicon).
+    */
+  def extractFrameFromRawRead(
+    rawWords:        Array[Int],
+    statusLeadWords: Int = 2
+  ): Array[Int] =
+    val start = statusLeadWords + UltraScalePlusDummyPadWords
+    require(
+      rawWords.length >= start + UltraScalePlusFrameWords,
+      s"Raw ICAPE3 capture too short: got ${rawWords.length} words, need >= ${start + UltraScalePlusFrameWords}"
+    )
+    rawWords.slice(start, start + UltraScalePlusFrameWords)
+
   /** Decodes raw `ICAPE3` 93-word frames (either already unswapped or raw SelectMAP-swapped) and Freeze-Mode
     * `FameMemDrain` 64-bit chunks into a complete [[DecodedSnapshot]].
+    *
+    * @param activeLowClbReadback
+    *   Xilinx UltraScale+ CLB FF readback cells store active-low (`~Q`) in configuration memory (verified on VU13P
+    *   silicon). Set to `true` when decoding real UltraScale+ `ICAPE3` captures, or `false` for active-high fixtures.
     */
   def decodeSnapshot(
-    om:                  FameOmSnapshot,
-    plan:                SnapshotPlan,
-    capturedFrames:      Map[SlrFrameAddr, Array[Int]],
-    drainedMemChunks:    Map[Int, Vector[BigInt]],
-    targetCycle:         Long,
-    framesAreBitSwapped: Boolean = true
+    om:                   FameOmSnapshot,
+    plan:                 SnapshotPlan,
+    capturedFrames:       Map[SlrFrameAddr, Array[Int]],
+    drainedMemChunks:     Map[Int, Vector[BigInt]],
+    targetCycle:          Long,
+    framesAreBitSwapped:  Boolean = true,
+    activeLowClbReadback: Boolean = true
   ): DecodedSnapshot =
     // 1. Decode all FF / LUTRAM registers from captured 93-word ICAPE3 frames
     val regAccum = mutable.HashMap.empty[Int, BigInt]
@@ -320,7 +348,8 @@ object IcapFrameDecoder:
       val rawWord    = frameWords(wordIdx)
       val word       = if framesAreBitSwapped then selectMapBitSwap(rawWord) else rawWord
       val rawBit     = (word >>> bitIdx) & 1
-      val bitVal     = if b.inverted then rawBit ^ 1 else rawBit
+      val polBit     = if activeLowClbReadback then rawBit ^ 1 else rawBit
+      val bitVal     = if b.inverted then polBit ^ 1 else polBit
       if bitVal != 0 then regAccum(b.elementId) = regAccum(b.elementId).setBit(b.bitIndex)
 
     val decodedRegs = om.stateElements.map { st =>

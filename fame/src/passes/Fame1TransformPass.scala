@@ -642,9 +642,9 @@ final class Fame1TransformPass(
       newXdcs += FameXdcRecord(
         clockDomain = "host_clock",
         mfmr = 1,
-        constraint = """# UltraScale+ ICAPE3 Readback Capture & Logic Allocation (.ll) settings (UG570)
+        constraint = """# UltraScale+ ICAPE3 Readback Capture & Logic Allocation (.ll) settings (UG570 / Vivado 2026.2)
                        |set_property BITSTREAM.READBACK.ICAP_SELECT TOP [current_design]
-                       |set_property BIT_READBACK TRUE [current_design]
+                       |set_property BITSTREAM.READBACK.SECURITY NONE [current_design]
                        |# Invoke: write_bitstream -logic_location_file <design>.bit""".stripMargin
       )
 

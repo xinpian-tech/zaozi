@@ -729,7 +729,7 @@ object GoldenGatePassSpec extends TestSuite:
         assert(!res.verilog.contains("AbstractIcapStub"))
         assert(res.verilog.contains("fame_mem_drain_en"))
         assert(res.verilog.contains("fame_mem_drain_data"))
-        assert(res.xdc.contains("BIT_READBACK TRUE"))
+        assert(res.xdc.contains("BITSTREAM.READBACK.SECURITY NONE"))
         assert(res.xdc.contains("BITSTREAM.READBACK.ICAP_SELECT TOP"))
         // Real omlib-evaluated OM tracks BOTH c0 and c1 instances cleanly without duplicating CoreWithMem!
         assert(res.om.stateElements.size == 2)
@@ -763,9 +763,9 @@ object GoldenGatePassSpec extends TestSuite:
         assert(res.om.stateElements.size == 2)
         assert(res.om.memDrains.isEmpty)
 
-      // 8. End-to-End .ll reconciliation + UltraScale+ 93-word ICAPE3 decode + Simulator-Agnostic Replay Bundle!
+      // 8. End-to-End .ll reconciliation (Vivado 2026.2 Revision 4 `SLR1 0` + legacy `SLR=0`) + UltraScale+ 93-word ICAPE3 decode + Replay Bundle!
       val llBuilder = new StringBuilder
-      llBuilder.append("; Vivado Logic Allocation test fixture (UltraScale+ multi-SLR)\n")
+      llBuilder.append("Revision 4\n; Vivado 2026.2 Logic Allocation test fixture (UltraScale+ multi-SLR)\n")
       for bit <- 0 until 16 do
         val invTag = if bit == 0 then " Invert=1" else ""
         llBuilder.append(
@@ -773,7 +773,7 @@ object GoldenGatePassSpec extends TestSuite:
         )
       for bit <- 0 until 16 do
         llBuilder.append(
-          f"Bit ${2000 + bit} 0x00020004 ${64 + bit} SLR=1 Block=SLICE_X50Y80 Latch=BQ Net=target/c1/cycle_cnt_reg[$bit]\n"
+          f"Bit ${2000 + bit} 0x00020004 ${64 + bit} SLR1 0 Block=SLICE_X50Y80 Latch=BQ Net=target/c1/cycle_cnt[$bit]\n"
         )
 
       val llEntries = LogicAllocationParser.parse(llBuilder.toString())
@@ -783,19 +783,26 @@ object GoldenGatePassSpec extends TestSuite:
       assert(plan.coverage.totalBits == 32)
       assert(plan.farFrames == Vector(SlrFrameAddr(0, 0x00010002L), SlrFrameAddr(1, 0x00020004L)))
 
-      // Verify UltraScale+ ICAPE3 capture command sequence (CTL1[23], RCFG, 93-word frames, SelectMAP bit-swap)
+      // Verify UltraScale+ ICAPE3 capture command sequence (CTL1[23], RCFG, 220-word random read, SelectMAP bit-swap)
       val icapCmds = IcapFrameDecoder.buildCaptureCommandWords(plan)
       assert(icapCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.WordSync)))
       assert(icapCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.WordCaptureBit)))
       assert(icapCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.CmdRcfg)))
       assert(icapCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.CmdDesync)))
 
-      // Synthesize 93-word SelectMAP-swapped ICAPE3 frames encoding c0.cycle_cnt = 0xdead (bit 0 inverted!) and c1 = 0xbeef
-      val f0Words = Array.fill(IcapFrameDecoder.UltraScalePlusFrameWords)(0)
-      f0Words(1) =
-        IcapFrameDecoder.selectMapBitSwap(0xdead ^ 1) // frameOffset 32..47 -> word 1 bits 0..15, bit 0 inverted
-      val f1Words = Array.fill(IcapFrameDecoder.UltraScalePlusFrameWords)(0)
-      f1Words(2) = IcapFrameDecoder.selectMapBitSwap(0xbeef) // frameOffset 64..79 -> word 2 bits 0..15
+      // Synthesize 220-word raw UltraScale+ ICAPE3 captures (active-low CLB FF readback per UG570 & VU13P silicon!)
+      val rawF0 = Array.fill(IcapFrameDecoder.UltraScalePlusRandomReadWords)(0)
+      val rawF1 = Array.fill(IcapFrameDecoder.UltraScalePlusRandomReadWords)(0)
+      // Fill active-low 1s for 93-word frame region starting at index 122 (2 status + 120 dummy/pad)
+      for i <- 0 until IcapFrameDecoder.UltraScalePlusFrameWords do
+        rawF0(122 + i) = 0xffffffff
+        rawF1(122 + i) = 0xffffffff
+      rawF0(122 + 1) =
+        IcapFrameDecoder.selectMapBitSwap((0xdead ^ 1) ^ 0xffffffff) // frameOffset 32..47, bit 0 inverted, active-low
+      rawF1(122 + 2) = IcapFrameDecoder.selectMapBitSwap(0xbeef ^ 0xffffffff) // frameOffset 64..79, active-low
+
+      val f0Words = IcapFrameDecoder.extractFrameFromRawRead(rawF0)
+      val f1Words = IcapFrameDecoder.extractFrameFromRawRead(rawF1)
 
       val mem0Chunks = Vector.tabulate(16)(i =>
         if i == 0 then BigInt("aabbccddeeff0011", 16) else if i == 1 then BigInt("1122334455667788", 16) else BigInt(i)
@@ -808,7 +815,8 @@ object GoldenGatePassSpec extends TestSuite:
         capturedFrames = Map(SlrFrameAddr(0, 0x00010002L) -> f0Words, SlrFrameAddr(1, 0x00020004L) -> f1Words),
         drainedMemChunks = Map(0 -> mem0Chunks, 1 -> mem1Chunks),
         targetCycle = 123456L,
-        framesAreBitSwapped = true
+        framesAreBitSwapped = true,
+        activeLowClbReadback = true
       )
       assert(decoded.registers.find(_.instancePath == "SnapTop.c0").get.hexValue == "dead")
       assert(decoded.registers.find(_.instancePath == "SnapTop.c1").get.hexValue == "beef")
