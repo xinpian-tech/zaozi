@@ -158,8 +158,8 @@ given TypeImpl with
     ): BundleField[RWProbe[T]] =
       require(ref.instantiating)
       val rwProbe: RWProbe[T] = new RWProbe[T]:
-        val _baseType: T         = tpe
-        val _color:    LayerTree = layer
+        val _baseType: T                 = tpe
+        val _color:    Option[LayerTree] = Some(layer)
       val bf = BundleField[RWProbe[T]](name = bundleFieldName, isFlipped = false, dataType = rwProbe)
       ref._elements += bf
       bf
@@ -217,8 +217,8 @@ given TypeImpl with
     ): BundleField[RWProbe[T]] =
       require(ref.instantiating)
       val rwProbe: RWProbe[T] = new RWProbe[T]:
-        val _baseType: T         = tpe
-        val _color:    LayerTree = layer
+        val _baseType: T                 = tpe
+        val _color:    Option[LayerTree] = Some(layer)
       val bf = BundleField[RWProbe[T]](name = name, isFlipped = false, dataType = rwProbe)
       ref._elements += bf
       bf
@@ -260,7 +260,9 @@ given TypeImpl with
       Context,
       TypeImpl
     ): Type =
-      ref._baseType.toMlirType.getRef(true, ref._color.nameHierarchy)
+      ref._color match
+        case Some(layer) => ref._baseType.toMlirType.getRef(true, layer.nameHierarchy)
+        case None        => ref._baseType.toMlirType.getRef(true)
 
   extension (data: Data)
     def widthImpl(

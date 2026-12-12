@@ -338,6 +338,17 @@ trait ConstructorApi:
     sourcecode.Name.Machine,
     InstanceContext
   ):   Wire[T]
+  def ForceableWire[T <: Data & CanProbe](
+    refType: T
+  )(
+    using Arena,
+    Context,
+    Block,
+    sourcecode.File,
+    sourcecode.Line,
+    sourcecode.Name.Machine,
+    InstanceContext
+  ):   (Wire[T], Ref[RWProbe[T]])
   def Reg[T <: Data](
     refType: T
   )(
@@ -569,6 +580,56 @@ trait ProbeConnect[D <: Data & CanProbe, P <: RWProbe[D] | RProbe[D], DATA <: Re
     @targetName("resolve")
     def <==(
       that: PROBE
+    )(
+      using Arena,
+      Context,
+      Block,
+      LayerTree,
+      sourcecode.File,
+      sourcecode.Line
+    ): Unit
+
+trait RWProbeApi[D <: Data & CanProbe, PROBE <: Referable[RWProbe[D]]]:
+  extension (ref: PROBE)
+    def force(
+      clock:  Referable[Clock],
+      enable: Referable[Bool],
+      value:  Referable[D]
+    )(
+      using Arena,
+      Context,
+      Block,
+      LayerTree,
+      sourcecode.File,
+      sourcecode.Line
+    ): Unit
+
+    def release(
+      clock:  Referable[Clock],
+      enable: Referable[Bool]
+    )(
+      using Arena,
+      Context,
+      Block,
+      LayerTree,
+      sourcecode.File,
+      sourcecode.Line
+    ): Unit
+
+    def forceInitial(
+      enable: Referable[Bool],
+      value:  Referable[D]
+    )(
+      using Arena,
+      Context,
+      Block,
+      LayerTree,
+      sourcecode.File,
+      sourcecode.Line
+    ): Unit
+
+    def releaseInitial(
+      enable: Referable[Bool]
     )(
       using Arena,
       Context,

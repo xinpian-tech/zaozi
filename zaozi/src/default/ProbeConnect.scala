@@ -5,13 +5,17 @@ package me.jiuyang.zaozi.default
 import scala.annotation.targetName
 
 import me.jiuyang.zaozi.reftpe.Referable
-import me.jiuyang.zaozi.valuetpe.{CanProbe, Data, RProbe, RWProbe}
-import me.jiuyang.zaozi.{nameHierarchy, LayerTree, ProbeConnect}
+import me.jiuyang.zaozi.valuetpe.{Bool, CanProbe, Clock, Data, RProbe, RWProbe}
+import me.jiuyang.zaozi.{nameHierarchy, LayerTree, ProbeConnect, RWProbeApi}
 
 import org.llvm.circt.scalalib.dialect.firrtl.operation.{
   ConnectApi,
   RefCastApi,
   RefDefineApi,
+  RefForceApi,
+  RefForceInitialApi,
+  RefReleaseApi,
+  RefReleaseInitialApi,
   RefResolveApi,
   RefSendApi,
   given
@@ -62,10 +66,16 @@ given [D <: Data & CanProbe, P <: RWProbe[D] | RProbe[D], DATA <: Referable[D], 
       sourcecode.File,
       sourcecode.Line
     ): Unit =
+      val src         =
+        if that.refer.getType.equal(ref.refer.getType) then that.refer
+        else
+          val refCastOp = summon[RefCastApi].op(that.refer, ref.refer.getType, locate)
+          refCastOp.operation.appendToBlock()
+          refCastOp.result
       val refDefineOp = summon[RefDefineApi]
         .op(
           ref.refer,
-          that.refer,
+          src,
           locate
         )
       refDefineOp.operation.appendToBlock()
@@ -94,5 +104,71 @@ given [D <: Data & CanProbe, P <: RWProbe[D] | RProbe[D], DATA <: Referable[D], 
           ref.refer,
           locate
         )
+        .operation
+        .appendToBlock()
+
+given [D <: Data & CanProbe, PROBE <: Referable[RWProbe[D]]]: RWProbeApi[D, PROBE] with
+  extension (ref: PROBE)
+    def force(
+      clock:  Referable[Clock],
+      enable: Referable[Bool],
+      value:  Referable[D]
+    )(
+      using Arena,
+      Context,
+      Block,
+      LayerTree,
+      sourcecode.File,
+      sourcecode.Line
+    ): Unit =
+      summon[RefForceApi]
+        .op(clock.refer, enable.refer, ref.refer, value.refer, locate)
+        .operation
+        .appendToBlock()
+
+    def release(
+      clock:  Referable[Clock],
+      enable: Referable[Bool]
+    )(
+      using Arena,
+      Context,
+      Block,
+      LayerTree,
+      sourcecode.File,
+      sourcecode.Line
+    ): Unit =
+      summon[RefReleaseApi]
+        .op(clock.refer, enable.refer, ref.refer, locate)
+        .operation
+        .appendToBlock()
+
+    def forceInitial(
+      enable: Referable[Bool],
+      value:  Referable[D]
+    )(
+      using Arena,
+      Context,
+      Block,
+      LayerTree,
+      sourcecode.File,
+      sourcecode.Line
+    ): Unit =
+      summon[RefForceInitialApi]
+        .op(enable.refer, ref.refer, value.refer, locate)
+        .operation
+        .appendToBlock()
+
+    def releaseInitial(
+      enable: Referable[Bool]
+    )(
+      using Arena,
+      Context,
+      Block,
+      LayerTree,
+      sourcecode.File,
+      sourcecode.Line
+    ): Unit =
+      summon[RefReleaseInitialApi]
+        .op(enable.refer, ref.refer, locate)
         .operation
         .appendToBlock()
