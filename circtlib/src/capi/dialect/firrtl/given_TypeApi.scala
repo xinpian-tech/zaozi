@@ -6,6 +6,7 @@ import org.llvm.circt.*
 import org.llvm.circt.CAPI.{
   firrtlTypeGetAnalog,
   firrtlTypeGetAnyRef,
+  firrtlTypeGetAsyncReset,
   firrtlTypeGetBitWidth,
   firrtlTypeGetBoolean,
   firrtlTypeGetBundle,
@@ -31,6 +32,7 @@ import org.llvm.circt.CAPI.{
   firrtlTypeGetVectorNumElements,
   firrtlTypeIsAAnalog,
   firrtlTypeIsAAnyRef,
+  firrtlTypeIsAAsyncReset,
   firrtlTypeIsABoolean,
   firrtlTypeIsABundle,
   firrtlTypeIsAClass,
@@ -108,7 +110,9 @@ given TypeApi with
     firrtlClassElements.zipWithIndex.foreach:
       case (element, i) =>
         buffer.asSlice(element.sizeOf * i, element.sizeOf).copyFrom(element.segment)
-    Type(firrtlTypeGetClass(arena, context.segment, name.toStringRef.segment, firrtlClassElements.size, buffer))
+    Type(
+      firrtlTypeGetClass(arena, context.segment, name.flatSymbolRefAttrGet.segment, firrtlClassElements.size, buffer)
+    )
   inline def getClock(
     using arena: Arena,
     context:     Context
@@ -161,6 +165,10 @@ given TypeApi with
             case Seq(root)    => root.flatSymbolRefAttrGet
             case root +: rest => root.symbolRefAttrGet(rest.map(_.flatSymbolRefAttrGet))
       Type(firrtlTypeGetColoredRef(arena, tpe.segment, forceable, layersAttr.segment))
+  inline def getAsyncReset(
+    using arena: Arena,
+    context:     Context
+  ): Type = Type(firrtlTypeGetAsyncReset(arena, context.segment))
   inline def getReset(
     using arena: Arena,
     context:     Context
@@ -193,6 +201,7 @@ given TypeApi with
   extension (tpe:                      Type)
     inline def isAnalog:     Boolean = firrtlTypeIsAAnalog(tpe.segment)
     inline def isAnyRef:     Boolean = firrtlTypeIsAAnyRef(tpe.segment)
+    inline def isAsyncReset: Boolean = firrtlTypeIsAAsyncReset(tpe.segment)
     inline def isBoolean:    Boolean = firrtlTypeIsABoolean(tpe.segment)
     inline def isBundle:     Boolean = firrtlTypeIsABundle(tpe.segment)
     inline def isClass:      Boolean = firrtlTypeIsAClass(tpe.segment)

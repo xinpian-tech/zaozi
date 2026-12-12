@@ -45,6 +45,7 @@ given ValueApi with
     ): Unit =
       mlirValuePrintAsOperand(value.segment, state.segment, callback.stringToStringCallback.segment, MemorySegment.NULL)
     inline def replaceAllUsesOfWith(w: Value): Unit          = mlirValueReplaceAllUsesOfWith(value.segment, w.segment)
+    inline def isNull:                         Boolean       = MlirValue.ptr(value.segment).address == 0L
     inline def isOpResult:                     Boolean       = mlirValueIsAOpResult(value.segment)
     inline def isBlockArgument:                Boolean       = mlirValueIsABlockArgument(value.segment)
     inline def opResultGetOwner(

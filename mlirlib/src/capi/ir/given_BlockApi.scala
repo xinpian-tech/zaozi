@@ -54,6 +54,12 @@ given BlockApi with
     )(
       using arena: Arena
     ): Operation = Operation(mlirBlockAddArgument(arena, block.segment, tpe.segment, loc.segment))
+    inline def addArgumentValue(
+      tpe:         Type,
+      loc:         Location
+    )(
+      using arena: Arena
+    ): Value = Value(mlirBlockAddArgument(arena, block.segment, tpe.segment, loc.segment))
     inline def insertArgument(
       pos:         Int,
       tpe:         Type,
