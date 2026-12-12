@@ -17,6 +17,7 @@ import org.llvm.circt.scalalib.capi.dialect.firrtl.{
 import org.llvm.mlir.MlirOperation
 import org.llvm.mlir.scalalib.capi.ir.{
   Attribute,
+  AttributeApi,
   Block,
   Context,
   Location,
@@ -939,7 +940,8 @@ given WireApi with
     name:        String,
     location:    Location,
     nameKind:    FirrtlNameKind,
-    tpe:         Type
+    tpe:         Type,
+    forceable:   Boolean = false
   )(
     using arena: Arena,
     context:     Context
@@ -950,20 +952,22 @@ given WireApi with
         location = location,
         namedAttributes =
           val namedAttributeApi = summon[NamedAttributeApi]
-          Seq(
+          val baseAttrs         = Seq(
             // ::mlir::StringAttr
             namedAttributeApi.namedAttributeGet("name".identifierGet, name.stringAttrGet),
             // ::circt::firrtl::NameKindEnumAttr
             namedAttributeApi.namedAttributeGet("nameKind".identifierGet, nameKind.attrGetNameKind),
             // ::mlir::ArrayAttr
             namedAttributeApi.namedAttributeGet("annotations".identifierGet, Seq.empty.arrayAttrGet)
-            // ::circt::hw::InnerSymAttr
-            // namedAttributeApi.namedAttributeGet("inner_sym".identifierGet, ???),
-            // ::mlir::UnitAttr
-            // namedAttributeApi.namedAttributeGet("forceable".identifierGet, ???)
           )
+          if forceable then
+            baseAttrs :+ namedAttributeApi.namedAttributeGet(
+              "forceable".identifierGet,
+              summon[AttributeApi].unitAttrGet
+            )
+          else baseAttrs
         ,
-        resultsTypes = Some(Seq(tpe))
+        resultsTypes = Some(if forceable then Seq(tpe, tpe.getRef(true)) else Seq(tpe))
       )
     )
   extension (ref: Wire)
@@ -1110,7 +1114,7 @@ given RefReleaseInitialApi with
   ): RefReleaseInitial =
     RefReleaseInitial(
       summon[OperationApi].operationCreate(
-        name = "firrtl.ref.release",
+        name = "firrtl.ref.release_initial",
         location = location,
         operands = Seq(predicate, dest)
       )

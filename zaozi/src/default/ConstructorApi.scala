@@ -158,6 +158,35 @@ given ConstructorApi with
       val _tpe:   T     = refType
       val _refer: Value = wireOp.operation.getResult(0)
 
+  def ForceableWire[T <: Data & CanProbe](
+    refType: T
+  )(
+    using Arena,
+    Context,
+    Block,
+    sourcecode.File,
+    sourcecode.Line,
+    sourcecode.Name.Machine,
+    InstanceContext
+  ): (Wire[T], Ref[RWProbe[T]]) =
+    val wireOp = summon[WireApi].op(
+      name = valName,
+      location = locate,
+      nameKind = FirrtlNameKind.Interesting,
+      tpe = refType.toMlirType,
+      forceable = true
+    )
+    wireOp.operation.appendToBlock()
+    val wire   = new Wire[T]:
+      val _tpe:   T     = refType
+      val _refer: Value = wireOp.operation.getResult(0)
+    val probe  = new Ref[RWProbe[T]]:
+      val _tpe:   RWProbe[T] = new RWProbe[T]:
+        val _baseType: T                 = refType
+        val _color:    Option[LayerTree] = None
+      val _refer: Value      = wireOp.operation.getResult(1)
+    (wire, probe)
+
   def Reg[T <: Data](
     refType: T
   )(

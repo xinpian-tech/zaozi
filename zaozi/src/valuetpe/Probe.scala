@@ -23,7 +23,7 @@ trait RProbe[T <: CanProbe & Data] extends Data:
 
 trait RWProbe[T <: CanProbe & Data] extends Data:
   private[zaozi] val _baseType: T
-  private[zaozi] val _color:    LayerTree
+  private[zaozi] val _color:    Option[LayerTree]
 
   final def toMlirType(
     using Arena,
