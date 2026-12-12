@@ -231,6 +231,7 @@ object Main:
         os.write.over(outDir / "DitDah32FameTop.sv", res.verilog)
         os.write.over(outDir / "fame_om.json", upickle.default.write(res.om, indent = 2))
         os.write.over(outDir / "fame_readback.xdc", res.xdc)
+        res.rtlTs.foreach(ts => os.write.over(outDir / "fame_rtl_ts.json", upickle.default.write(ts)))
         if platform == TargetPlatform.Simulation then
           os.write.over(outDir / "AbstractClockGate.sv", Fame1TransformPass.abstractClockGateVerilog)
           os.write.over(outDir / "AbstractIcapStub.sv", Fame1TransformPass.abstractIcapStubVerilog)

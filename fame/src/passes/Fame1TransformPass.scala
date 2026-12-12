@@ -642,10 +642,14 @@ final class Fame1TransformPass(
       newXdcs += FameXdcRecord(
         clockDomain = "host_clock",
         mfmr = 1,
-        constraint = """# UltraScale+ ICAPE3 Readback Capture & Logic Allocation (.ll) settings (UG570 / Vivado 2026.2)
-                       |set_property BITSTREAM.READBACK.ICAP_SELECT TOP [current_design]
-                       |set_property BITSTREAM.READBACK.SECURITY NONE [current_design]
-                       |# Invoke: write_bitstream -logic_location_file <design>.bit""".stripMargin
+        constraint =
+          s"""# UltraScale+ ICAPE3 Readback Capture & Logic Allocation (.ll) settings (UG570 / Vivado 2026.2)
+             |set_property BITSTREAM.READBACK.ICAP_SELECT TOP [current_design]
+             |set_property BITSTREAM.READBACK.SECURITY NONE [current_design]
+             |# Zoomie zero-PPA-overhead boundary isolation (no DONT_TOUCH needed on internal FFs)
+             |set_property KEEP_HIERARCHY true [get_cells -quiet -hier -filter {ORIG_REF_NAME == "$innerSym" || REF_NAME == "$innerSym"}]
+             |# Invoke: write_bitstream -logic_location_file <design>.bit
+             |#         write_verilog -force -mode funcsim -cell <path>/target target_funcsim.v""".stripMargin
       )
 
     newChannels += FameChannelRecord(

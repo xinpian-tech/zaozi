@@ -70,5 +70,24 @@ report_timing_summary -file "$work_dir/impl_timing.rpt"
 report_utilization    -file "$work_dir/impl_util.rpt"
 write_bitstream -force -logic_location_file "$work_dir/fame_ditdah32.bit"
 write_debug_probes -force "$work_dir/fame_ditdah32.ltx"
-puts "DITDAH32_BUILD_SUCCESS: $work_dir/fame_ditdah32.bit + .ll + .ltx"
+
+# Zoomie Post-Impl Export: functional netlist of target island + 100% physical (CellName, RefName, LOC, BEL) map
+write_verilog -force -mode funcsim -cell u_bridge/u_fame_wrap/target "$work_dir/target_funcsim.v"
+set seq_cells [get_cells -hierarchical -filter {IS_SEQUENTIAL && NAME =~ "u_bridge/u_fame_wrap/target/*"}]
+set zfd [open "$work_dir/zoomie_cell_map.tsv" w]
+puts $zfd "rel_cell\tref_name\tloc\tbel\tinit\tis_inverted"
+set zpref "u_bridge/u_fame_wrap/target/"
+set zplen [string length $zpref]
+foreach c $seq_cells {
+  set cname [get_property NAME $c]
+  set ref   [get_property REF_NAME $c]
+  set loc   [get_property LOC $c]
+  set bel   [get_property BEL $c]
+  set init  ""
+  catch { set init [get_property INIT $c] }
+  set rel   [string range $cname $zplen end]
+  puts $zfd "$rel\t$ref\t$loc\t$bel\t$init\t0"
+}
+close $zfd
+puts "DITDAH32_BUILD_SUCCESS: $work_dir/fame_ditdah32.bit + .ll + .ltx + target_funcsim.v + zoomie_cell_map.tsv ([llength $seq_cells] seq cells)"
 exit

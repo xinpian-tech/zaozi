@@ -27,8 +27,9 @@ create_pblock pblock_fame_slr1
 add_cells_to_pblock [get_pblocks pblock_fame_slr1] [get_cells {u_bridge/u_fame_wrap/target u_bridge/u_fame_wrap/fame_icap}]
 resize_pblock [get_pblocks pblock_fame_slr1] -add {SLR1}
 
-# Preserve DitDah32 architectural PC (_GEN_4), instrReg & GPRs (gpr/_GEN_4..19) 1:1 for ICAPE3 + .ll readback
-set_property DONT_TOUCH true [get_cells -quiet -hierarchical -regexp {.*u_fame_wrap/target/dut/core/(_GEN_4|instrReg|gpr/_GEN_).*}]
+# Zoomie Zero-PPA-Overhead Isolation: preserve ONLY the outer FAME-1 target island boundary
+# (zero DONT_TOUCH on internal FFs/LUTs — Vivado applies full unconstrained optimization inside `target`!)
+set_property KEEP_HIERARCHY true [get_cells u_bridge/u_fame_wrap/target]
 
 # Align host_clk BUFG and FAME-1 target BUFGCEs for clean 0-cycle synchronous handoff
 set_property CLOCK_DELAY_GROUP fame1_sync_grp [get_nets -of [get_pins {u_sysclk_bufg/O u_bridge/u_fame_wrap/clock_buffer/O u_bridge/u_fame_wrap/fame_mem_drain_clk_buffer/O}]]

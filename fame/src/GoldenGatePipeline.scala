@@ -47,7 +47,8 @@ final case class GoldenGateConfig(
 final case class GoldenGateResult(
   verilog: String,
   om:      FameOmSnapshot,
-  xdc:     String)
+  xdc:     String,
+  rtlTs:   Option[me.jiuyang.zaozi.fame.snapshot.BooleanTransitionSystem] = None)
 
 /** Composable driver for Zaozi's modern CIRCT / Syntheke FAME ExternalPasses.
   *
@@ -373,19 +374,55 @@ object GoldenGatePipeline:
     // Stage 2: Configure CIRCT `select_inst_choice` and (for FPGA) lower probes to synthesizable ports
     configureCircuitSpecialization(rootOp, cfg)
 
-    // Stage 3: Lower FIRRTL -> HW -> SV -> finalizeIR -> ExportVerilog via CIRCT Firtool CAPI
+    val topSymName    = FirrtlIrUtils.circuitName(FirrtlIrUtils.findCircuit(rootOp))
+    val targetModName = if cfg.fame1Transform then s"${topSymName}_fame1_target" else topSymName
+
+    // Stage 3: Lower FIRRTL -> HW (-> optional generic RTL TransitionSystem extraction) -> SV -> ExportVerilog
     val verilog = new StringBuilder
-    val pm      = summon[PassManagerApi].passManagerCreate
     val opts    = summon[FirtoolApi].firtoolOptionsCreateDefault
     try
-      pm.enableVerifier(true)
-      require(pm.preprocessTransforms(opts).succeeded, "firtool preprocessTransforms failed")
-      require(pm.chirrtlToLowFIRRTL(opts).succeeded, "firtool chirrtlToLowFIRRTL failed")
-      require(pm.lowFIRRTLToHW(opts, "goldengate.fir").succeeded, "firtool lowFIRRTLToHW failed")
-      require(pm.hwToSV(opts).succeeded, "firtool hwToSV failed")
-      require(pm.exportVerilog(opts, s => verilog.append(s)).succeeded, "firtool exportVerilog failed")
-      require(pm.finalizeIR(opts).succeeded, "firtool finalizeIR failed")
-      if pm.runOnOp(rootOp).failed then throw new IllegalStateException("GoldenGatePipeline FIRRTL->SV lowering failed")
+      val rtlTsOpt: Option[me.jiuyang.zaozi.fame.snapshot.BooleanTransitionSystem] =
+        if cfg.enableStateSnapshot then
+          val pmHw = summon[PassManagerApi].passManagerCreate
+          try
+            pmHw.enableVerifier(true)
+            require(pmHw.preprocessTransforms(opts).succeeded, "firtool preprocessTransforms failed")
+            require(pmHw.chirrtlToLowFIRRTL(opts).succeeded, "firtool chirrtlToLowFIRRTL failed")
+            require(pmHw.lowFIRRTLToHW(opts, "goldengate.fir").succeeded, "firtool lowFIRRTLToHW failed")
+            if pmHw.runOnOp(rootOp).failed then
+              throw new IllegalStateException("GoldenGatePipeline FIRRTL->HW lowering failed")
+          finally pmHw.destroy()
+
+          val extracted = scala.util
+            .Try(
+              me.jiuyang.zaozi.fame.snapshot.CirctHwIrExtractor.extract(module, targetModName)
+            )
+            .toOption
+
+          val pmSv = summon[PassManagerApi].passManagerCreate
+          try
+            pmSv.enableVerifier(true)
+            require(pmSv.hwToSV(opts).succeeded, "firtool hwToSV failed")
+            require(pmSv.exportVerilog(opts, s => verilog.append(s)).succeeded, "firtool exportVerilog failed")
+            require(pmSv.finalizeIR(opts).succeeded, "firtool finalizeIR failed")
+            if pmSv.runOnOp(rootOp).failed then
+              throw new IllegalStateException("GoldenGatePipeline HW->SV lowering failed")
+          finally pmSv.destroy()
+          extracted
+        else
+          val pm = summon[PassManagerApi].passManagerCreate
+          try
+            pm.enableVerifier(true)
+            require(pm.preprocessTransforms(opts).succeeded, "firtool preprocessTransforms failed")
+            require(pm.chirrtlToLowFIRRTL(opts).succeeded, "firtool chirrtlToLowFIRRTL failed")
+            require(pm.lowFIRRTLToHW(opts, "goldengate.fir").succeeded, "firtool lowFIRRTLToHW failed")
+            require(pm.hwToSV(opts).succeeded, "firtool hwToSV failed")
+            require(pm.exportVerilog(opts, s => verilog.append(s)).succeeded, "firtool exportVerilog failed")
+            require(pm.finalizeIR(opts).succeeded, "firtool finalizeIR failed")
+            if pm.runOnOp(rootOp).failed then
+              throw new IllegalStateException("GoldenGatePipeline FIRRTL->SV lowering failed")
+          finally pm.destroy()
+          None
 
       // Stage 4: Evaluate finalized CIRCT `om.class @FameMetadata(%basepath: !om.frozenbasepath)` via `omlib`!
       val omSnap = FameOm.evaluate(module)
@@ -393,9 +430,8 @@ object GoldenGatePipeline:
       GoldenGateResult(
         verilog = verilog.toString(),
         om = omSnap,
-        xdc = omSnap.xdcs.map(_.constraint).mkString("\n")
+        xdc = omSnap.xdcs.map(_.constraint).mkString("\n"),
+        rtlTs = rtlTsOpt
       )
-    finally
-      pm.destroy()
-      opts.destroy
+    finally opts.destroy
 end GoldenGatePipeline

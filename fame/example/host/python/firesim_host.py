@@ -142,6 +142,30 @@ class SimIf(abc.ABC):
             out.append((hi << 32) | lo)
         return out
 
+    def zoomie_step_one(
+        self, dram_rx_flit: Optional[int]
+    ) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        """Step exactly 1 FAME-1 target cycle with optional DRAM_RX flit and return (dram_tx, uart_tx, tel_flit)."""
+        if dram_rx_flit is not None:
+            self.write32(REG_DRAM_RX_LO, dram_rx_flit & 0xFFFFFFFF)
+            self.write32(REG_DRAM_RX_HI, (dram_rx_flit >> 32) & 0xFFFFFFFF)
+        self.write32(REG_STEP_CYCLES, 1)
+        st = self.read32(REG_STATUS)
+        dtx: Optional[int] = None
+        if (st & ST_DRAM_TX_EMPTY) == 0:
+            lo = self.read32(REG_DRAM_TX_LO)
+            hi = self.read32(REG_DRAM_TX_HI)
+            dtx = (hi << 32) | lo
+        utx: Optional[int] = None
+        if (st & ST_UART_TX_EMPTY) == 0:
+            utx = self.read32(REG_UART_TX_BYTE) & 0xFF
+        tel: Optional[int] = None
+        if (st & ST_TEL_EMPTY) == 0:
+            lo = self.read32(REG_TEL_FLIT_LO)
+            hi = self.read32(REG_TEL_FLIT_HI)
+            tel = (hi << 32) | lo
+        return dtx, utx, tel
+
     def drain_sram_words(self, sel: int, depth: int) -> List[int]:
         self.write32(REG_MEM_DRAIN_SEL, sel)
         self.write32(REG_MEM_DRAIN_WORD, 0)
@@ -308,6 +332,33 @@ proc fame_drain_tel {} {
   return [join $res " "]
 }
 
+proc fame_zoomie_step {has_rx rx_hi rx_lo} {
+  if {$has_rx} {
+    fame_wr 0x20 $rx_lo
+    fame_wr 0x24 $rx_hi
+  }
+  fame_wr 0x10 1
+  set st [fame_rd 0x04]
+  set hd 0; set dhi 0; set dlo 0
+  if {($st & 0x20) == 0} {
+    set hd 1
+    set dlo [fame_rd 0x28]
+    set dhi [fame_rd 0x2C]
+  }
+  set hu 0; set ub 0
+  if {($st & 0x40) == 0} {
+    set hu 1
+    set ub [expr {[fame_rd 0x38] & 0xFF}]
+  }
+  set ht 0; set thi 0; set tlo 0
+  if {($st & 0x80) == 0} {
+    set ht 1
+    set tlo [fame_rd 0x40]
+    set thi [fame_rd 0x44]
+  }
+  return [format "%d %08x %08x %d %02x %d %08x %08x" $hd $dhi $dlo $hu $ub $ht $thi $tlo]
+}
+
 proc fame_drain_sram {sel depth} {
   fame_wr 0x50 $sel
   fame_wr 0x58 0
@@ -457,6 +508,21 @@ proc fame_icap_frame {far rd_words} {
     def drain_telemetry(self) -> List[int]:
         out = self._eval_tcl("fame_drain_tel")
         return [int(tok, 16) for tok in out.split()] if out else []
+
+    def zoomie_step_one(
+        self, dram_rx_flit: Optional[int]
+    ) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        if dram_rx_flit is None:
+            out = self._eval_tcl("fame_zoomie_step 0 0 0")
+        else:
+            hi = (dram_rx_flit >> 32) & 0xFFFFFFFF
+            lo = dram_rx_flit & 0xFFFFFFFF
+            out = self._eval_tcl(f"fame_zoomie_step 1 {hi} {lo}")
+        parts = out.split()
+        dtx = ((int(parts[1], 16) << 32) | int(parts[2], 16)) if int(parts[0]) != 0 else None
+        utx = int(parts[4], 16) if int(parts[3]) != 0 else None
+        tel = ((int(parts[6], 16) << 32) | int(parts[7], 16)) if int(parts[5]) != 0 else None
+        return dtx, utx, tel
 
     def drain_sram_words(self, sel: int, depth: int) -> List[int]:
         out = self._eval_tcl(f"fame_drain_sram {sel} {depth}")
@@ -620,6 +686,19 @@ def main() -> int:
     ap.add_argument("--step-quantum", type=int, default=20, help="Target cycles per FAME-1 quantum (models DRAM latency)")
     ap.add_argument("--post-hello-steps", type=int, default=20, help="Extra steps after UART newline so SRAM[4] & done: settle")
     ap.add_argument("--print-trace", action="store_true", help="Print every decoded retired PC from telemetry")
+    ap.add_argument(
+        "--zoomie-window",
+        nargs=2,
+        type=int,
+        metavar=("T0", "W"),
+        default=None,
+        help="Capture real mid-execution Zoomie window [T0, T0+W): T0 ICAPE3+SRAM snapshot, exact W-cycle stimulus/outputs, and T1=T0+W golden ICAPE3 snapshot",
+    )
+    ap.add_argument(
+        "--zoomie-dir",
+        default=None,
+        help="Output directory for --zoomie-window artifacts (snapshot_t0.json, snapshot_t1.json, boundary_stimulus.jsonl, golden_outputs.jsonl)",
+    )
     args = ap.parse_args()
 
     dram = DramBridge(mem_bytes=1 << 20)
@@ -643,8 +722,50 @@ def main() -> int:
         if magic != EXPECTED_MAGIC:
             raise RuntimeError(f"MAGIC mismatch: got 0x{magic:08x}, expected 0x{EXPECTED_MAGIC:08x}")
 
+        # Resolve SLR1 FAR list upfront (used by --zoomie-window and/or final --snapshot-out)
+        far_list: List[int] = []
+        if args.plan:
+            plan_js = json.loads(Path(args.plan).read_text())
+            for fr in plan_js.get("farFrames", []):
+                if fr.get("slr", 1) == 1:
+                    far_list.append(int(fr["far"], 16))
+        for fh in args.fars:
+            v = int(fh, 16)
+            if v not in far_list:
+                far_list.append(v)
+        if args.max_fars > 0:
+            far_list = far_list[: args.max_fars]
+
+        def capture_snapshot(out_path: Path, label: str, ctrl_restore: int) -> Tuple[int, List[int], List[dict]]:
+            cyc = simif.read32(REG_TARGET_CYCLES)
+            simif.write32(REG_CTRL, ctrl_restore | CTRL_MEM_DRAIN_EN)
+            sram_w = simif.drain_sram_words(sel=0, depth=args.sram_depth)
+            simif.write32(REG_CTRL, ctrl_restore)
+            caps: List[dict] = []
+            if far_list:
+                print(f"\n[Zoomie {label}] Capturing {len(far_list)} SLR1 ICAPE3 frames + SRAM at cycle={cyc}...")
+                t_ic = time.time()
+                for idx, far in enumerate(far_list):
+                    raw = simif.icap_capture_frame(far, rd_words=220)
+                    caps.append({
+                        "slr": 1,
+                        "far": f"0x{far:08x}",
+                        "words": [f"0x{w:08x}" for w in raw],
+                    })
+                    if (idx + 1) % 10 == 0 or (idx + 1) == len(far_list):
+                        print(f"  ICAPE3 ({label}): {idx + 1}/{len(far_list)} frames ({time.time() - t_ic:.1f}s)")
+            payload = {
+                "targetCycle": cyc,
+                "framesAreBitSwapped": True,
+                "memories": {"0": [f"0x{w:016x}" for w in sram_w]},
+                "rawIcapCaptures": caps,
+            }
+            out_path.write_text(json.dumps(payload, indent=2) + "\n")
+            print(f"[Zoomie {label}] Wrote {out_path} (targetCycle={cyc})")
+            return cyc, sram_w, caps
+
         # 2. Reset Host Bridge & Step 8 Target Cycles in Target Reset
-        base_ctrl = CTRL_AUTO_DRAIN_TEL
+        base_ctrl = CTRL_AUTO_DRAIN_TEL | CTRL_PAUSE_ON_DRAM_TX
         simif.write32(REG_CTRL, base_ctrl | CTRL_HOST_RESET | CTRL_TARGET_RESET)
         simif.write32(REG_CTRL, base_ctrl | CTRL_TARGET_RESET)
         simif.write32(REG_STEP_CYCLES, 8)
@@ -659,8 +780,111 @@ def main() -> int:
         uart_chars: List[str] = []
         hello_seen = False
         post_hello_rem = args.post_hello_steps
+        pending_rx_flit: Optional[int] = None
 
         print("[UART] Live output: ", end="", flush=True)
+
+        # 3a. Optional Real Silicon Zoomie Window Capture [T0, T0+W)
+        if args.zoomie_window is not None:
+            win_t0, win_w = args.zoomie_window
+            zdir = Path(args.zoomie_dir or "zoomie_capture")
+            zdir.mkdir(parents=True, exist_ok=True)
+            print(f"\n[Zoomie] Advancing deterministically to T0={win_t0} (window W={win_w})...")
+            while True:
+                cur_cyc = simif.read32(REG_TARGET_CYCLES)
+                if cur_cyc >= win_t0:
+                    break
+                rem_to_t0 = win_t0 - cur_cyc
+                step_n = min(args.step_quantum, rem_to_t0)
+                if pending_rx_flit is not None:
+                    simif.push_dram_and_step(pending_rx_flit, step_n)
+                    pending_rx_flit = None
+                else:
+                    simif.write32(REG_STEP_CYCLES, step_n)
+                st, tx_flit = simif.poll_status_and_pop_dram()
+                if tx_flit is not None:
+                    pending_rx_flit = dram.handle_tx_flit(tx_flit)
+                if (st & ST_UART_TX_EMPTY) == 0:
+                    for ch in simif.drain_uart_tx():
+                        c = chr(ch)
+                        uart_chars.append(c)
+                        print(c, end="", flush=True)
+                        if "".join(uart_chars).endswith("hello world\n") and not hello_seen:
+                            hello_seen = True
+                for f in simif.drain_telemetry():
+                    tel.consume_flit(f)
+
+            # Drain any residual outputs before freezing at T0
+            simif.write32(REG_STEP_CYCLES, 0)
+            st, tx_flit = simif.poll_status_and_pop_dram()
+            if tx_flit is not None:
+                if pending_rx_flit is not None:
+                    raise RuntimeError("Unexpected second DRAM_TX while pending_rx_flit is buffered")
+                pending_rx_flit = dram.handle_tx_flit(tx_flit)
+            for ch in simif.drain_uart_tx():
+                c = chr(ch)
+                uart_chars.append(c)
+                print(c, end="", flush=True)
+            for f in simif.drain_telemetry():
+                tel.consume_flit(f)
+
+            t0_actual, _, _ = capture_snapshot(zdir / "snapshot_t0.json", "T0", base_ctrl)
+            stim_lines: List[str] = []
+            gold_lines: List[str] = []
+            t_win = time.time()
+            for w_idx in range(win_w):
+                cyc_now = t0_actual + w_idx
+                rx_in = pending_rx_flit
+                pending_rx_flit = None
+                stim_lines.append(json.dumps({
+                    "cycle": cyc_now,
+                    "reset": 0,
+                    "dram_rx_valid": 1 if rx_in is not None else 0,
+                    "dram_rx_flit": f"0x{rx_in or 0:016x}",
+                    "uart_rx_valid": 0,
+                    "uart_rx_flit": "0x0000000000000000",
+                    "telemetry_ready": 1,
+                    "telemetry_token": 1,
+                    "fame_mem_drain_en": 0,
+                    "fame_mem_drain_sel": 0,
+                    "fame_mem_drain_addr": 0,
+                    "fame_mem_drain_word": 0,
+                }))
+                dtx, utx, tflit = simif.zoomie_step_one(rx_in)
+                gold_lines.append(json.dumps({
+                    "cycle": cyc_now,
+                    "dram_tx_valid": 1 if dtx is not None else 0,
+                    "dram_tx_flit": f"0x{dtx or 0:016x}",
+                    "uart_tx_valid": 1 if utx is not None else 0,
+                    "uart_tx_flit": f"0x{utx or 0:016x}",
+                    "telemetry_valid": 1 if tflit is not None else 0,
+                    "telemetry_flit": f"0x{tflit or 0:016x}",
+                }))
+                if dtx is not None:
+                    pending_rx_flit = dram.handle_tx_flit(dtx)
+                if utx is not None:
+                    c = chr(utx)
+                    uart_chars.append(c)
+                    print(c, end="", flush=True)
+                    if "".join(uart_chars).endswith("hello world\n") and not hello_seen:
+                        hello_seen = True
+                if tflit is not None:
+                    tel.consume_flit(tflit)
+
+            (zdir / "boundary_stimulus.jsonl").write_text("\n".join(stim_lines) + "\n")
+            (zdir / "golden_outputs.jsonl").write_text("\n".join(gold_lines) + "\n")
+            print(f"\n[Zoomie] Recorded {win_w} exact cycles in {time.time() - t_win:.2f}s "
+                  f"(dram_tx={sum(1 for l in gold_lines if '\"dram_tx_valid\": 1' in l)}, "
+                  f"uart_tx={sum(1 for l in gold_lines if '\"uart_tx_valid\": 1' in l)}, "
+                  f"tel={sum(1 for l in gold_lines if '\"telemetry_valid\": 1' in l)})")
+
+            t1_actual, _, _ = capture_snapshot(zdir / "snapshot_t1.json", "T1", base_ctrl)
+            if t1_actual != t0_actual + win_w:
+                raise RuntimeError(f"Zoomie window cycle mismatch: T0={t0_actual}, W={win_w}, T1={t1_actual}")
+            if pending_rx_flit is not None:
+                simif.push_dram_and_step(pending_rx_flit, 0)
+                pending_rx_flit = None
+
         for step_idx in range(args.max_steps):
             simif.write32(REG_STEP_CYCLES, args.step_quantum)
             st, tx_flit = simif.poll_status_and_pop_dram()
@@ -725,22 +949,9 @@ def main() -> int:
         simif.write32(REG_CTRL, base_ctrl)
         print("FameMemDrain SRAM   : " + " ".join(f"[{i}]=0x{sram_words[i] & 0xFFFFFFFF:08x}" for i in range(min(5, len(sram_words)))))
 
-        # 5. UltraScale+ ICAPE3 Readback Capture (SLR1 FAR frames)
-        far_list: List[int] = []
-        if args.plan:
-            plan_js = json.loads(Path(args.plan).read_text())
-            for fr in plan_js.get("farFrames", []):
-                if fr.get("slr", 1) == 1:
-                    far_list.append(int(fr["far"], 16))
-        for fh in args.fars:
-            v = int(fh, 16)
-            if v not in far_list:
-                far_list.append(v)
-        if args.max_fars > 0:
-            far_list = far_list[: args.max_fars]
-
+        # 5. Optional Final UltraScale+ ICAPE3 Readback Capture (SLR1 FAR frames)
         raw_icap_captures = []
-        if far_list:
+        if far_list and args.snapshot_out:
             print(f"[ICAPE3] Capturing {len(far_list)} SLR1 configuration frames (220 words/frame)...")
             t_icap = time.time()
             for idx, far in enumerate(far_list):

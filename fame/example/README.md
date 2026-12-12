@@ -98,3 +98,50 @@ This example migrates the standalone RV32E/C/I RISC-V core (**`DitDah32`**), `Ua
      /tmp/ditdah32/fpga/hw_snapshot.json \
      /tmp/ditdah32/replay_bundle
    ```
+
+## Zero-`DONT_TOUCH` Zoomie Waveform Reconstruction (`ZoomieCli`)
+
+`me.jiuyang.zaozi.fame.snapshot.ZoomieCli` is a generic Zaozi waveform reconstruction toolchain that requires **zero `DONT_TOUCH` constraints on internal FFs** (only `KEEP_HIERARCHY true` on the outer FAME-1 `target` boundary, preserving full FPGA synthesis/P&R QoR):
+
+1. **Plan SLR1 `ICAPE3` FAR frames from `zoomie_cell_map.tsv` + Vivado `.ll`**:
+   ```bash
+   mill fame.runMain me.jiuyang.zaozi.fame.snapshot.ZoomieCli plan \
+     /tmp/ditdah32/fpga/zoomie_cell_map.tsv \
+     /tmp/ditdah32/fpga/target.ll \
+     /tmp/ditdah32/fpga/zoomie_plan.json
+   ```
+
+2. **Align Pre-Opt Zaozi RTL (`fame_rtl_ts.json`) <-> Post-Impl Vivado Netlist (`target_funcsim.v`)**:
+   Uses CIRCT `circt-verilog --ir-hw` + `CirctHwIrExtractor` + CEGAR simulation signatures + Z3 1-cycle inductive LEC + automatic local retiming island isolation:
+   ```bash
+   mill fame.runMain me.jiuyang.zaozi.fame.snapshot.ZoomieCli align \
+     /tmp/ditdah32/fpga/fame_rtl_ts.json \
+     /tmp/ditdah32/fpga/target_funcsim.v \
+     /tmp/ditdah32/fpga/zoomie_rtl_map.json
+   ```
+
+3. **Capture a Real Mid-Execution Window `[T0, T0+W)` on VU13P**:
+   ```bash
+   python3 fame/example/host/python/firesim_host.py \
+     --backend jtag-axi \
+     --image /tmp/ditdah32/hello.bin \
+     --om /tmp/ditdah32/fpga/fame_om.json \
+     --plan /tmp/ditdah32/fpga/zoomie_plan.json \
+     --zoomie-window 500 160 \
+     --zoomie-dir /tmp/ditdah32/fpga/zoomie_capture
+   ```
+
+4. **Invert Pre-Opt RTL State (1-Cycle $\Phi$ + Z3 $k$-Cycle BMC for Retiming Islands) & Replay VCD Waveforms**:
+   ```bash
+   mill fame.runMain me.jiuyang.zaozi.fame.snapshot.ZoomieCli reconstruct \
+     /tmp/ditdah32/fpga/zoomie_plan.json \
+     /tmp/ditdah32/fpga/zoomie_rtl_map.json \
+     /tmp/ditdah32/fpga/fame_rtl_ts.json \
+     /tmp/ditdah32/fpga/target_funcsim.v \
+     /tmp/ditdah32/fpga/zoomie_capture/snapshot_t0.json \
+     /tmp/ditdah32/fpga/zoomie_capture/boundary_stimulus.jsonl \
+     /tmp/ditdah32/fpga/zoomie_recon \
+     --snapshot-t1 /tmp/ditdah32/fpga/zoomie_capture/snapshot_t1.json
+   ```
+   Replay on untouched original Zaozi RTL (`fame/example/host/cpp/zoomie_rtl_replay_tb.sv` + `zoomie_replay_main.cpp`) and/or post-impl physical netlist (`zoomie_phys_replay_tb.sv`) with Verilator `--trace` to dump cycle-accurate `.vcd` waveforms and verify 100% output & `T1` state match against the second real VU13P `ICAPE3` capture.
+
