@@ -696,4 +696,27 @@ object Fame1TransformPass:
       |endmodule
       |`endif
       |""".stripMargin
+
+  /** Behavioral RTL simulation stub for `AbstractIcapStub` (`@Simulation` case of `@FamePlatform`). */
+  val abstractIcapStubVerilog: String =
+    """// SPDX-License-Identifier: Apache-2.0
+      |`ifndef ABSTRACTICAPSTUB
+      |`define ABSTRACTICAPSTUB
+      |module AbstractIcapStub (
+      |  input  wire        CLK,
+      |  input  wire        CSIB,
+      |  input  wire [31:0] I,
+      |  input  wire        RDWRB,
+      |  output wire        AVAIL,
+      |  output wire [31:0] O,
+      |  output wire        PRDONE,
+      |  output wire        PRERROR
+      |);
+      |  assign AVAIL   = 1'b1;
+      |  assign O       = 32'h0000_0000;
+      |  assign PRDONE  = 1'b1;
+      |  assign PRERROR = 1'b0;
+      |endmodule
+      |`endif
+      |""".stripMargin
 end Fame1TransformPass

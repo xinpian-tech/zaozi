@@ -146,10 +146,10 @@ object GoldenGatePipeline:
         choices.toSeq.map(_.stringAttrGet).arrayAttrGet
       )
 
-    // 2. For Xilinx FPGA synthesis, inline enabled layers and lower read-only FIRRTL Probes into flat
-    //    synthesizable output ports (equivalent to `--firrtl-specialize-layers --firrtl-probes-to-signals`)
-    //    so Vivado synthesis receives zero `bind` and zero XMR (`Top.dut.sig`) references.
-    val runFpgaProbesToSignals = cfg.platform == TargetPlatform.XilinxFpga && cfg.enableLayersForFpga
+    // 2. When `enableLayersForFpga` is set, inline enabled layers and lower read-only FIRRTL Probes into flat
+    //    synthesizable output ports (zero `bind`, zero XMR) so both FPGA synthesis and FAME-1 Verilator meta-simulation
+    //    execute identical self-contained RTL (differing only in `@FamePlatform` instance_choice primitives).
+    val runFpgaProbesToSignals = cfg.enableLayersForFpga
     if runFpgaProbesToSignals then lowerProbesForFpga(circuit)
 
     (choices.nonEmpty, runFpgaProbesToSignals)
@@ -197,13 +197,70 @@ object GoldenGatePipeline:
     // Remove top-level `firrtl.layer` declarations and any `enable_layers` attribute
     for op <- FirrtlIrUtils.opsIn(cBody) if op.getName.str == "firrtl.layer" do erase(op)
 
-    // 2. Bottom-up postorder across InstanceGraph: unwrap `!firrtl.probe<T>` ports and ops into plain `T` signals
+    // 2. Bottom-up postorder across InstanceGraph: recursively unwrap `!firrtl.probe<T>` and `!firrtl.openbundle<...>`
+    //    ports/wires/ops into plain synthesizable `T` / `!firrtl.bundle<...>` signals and `firrtl.matchingconnect`.
     val graph          = me.jiuyang.zaozi.fame.ir.InstanceGraph.build(circuit)
     val postorder      = graph.subtreePostorderModules(graph.topName)
     val unwrappedPorts = scala.collection.mutable.HashMap.empty[String, Map[Int, org.llvm.mlir.scalalib.capi.ir.Type]]
 
     def valueKey(v: org.llvm.mlir.scalalib.capi.ir.Value): Long =
       v.segment.get(java.lang.foreign.ValueLayout.ADDRESS, 0).address()
+
+    def printType(t: org.llvm.mlir.scalalib.capi.ir.Type): String =
+      val sb = new StringBuilder
+      t.print(s => sb.append(s))
+      sb.toString()
+
+    def extractProbeInnerText(printed: String): Option[String] =
+      val startIdx = printed.indexOf('<')
+      if startIdx < 0 || !printed.endsWith(">") then None
+      else
+        val inner = printed.substring(startIdx + 1, printed.length - 1)
+        var depth = 0
+        var cut   = inner.length
+        var i     = 0
+        while i < inner.length && cut == inner.length do
+          inner.charAt(i) match
+            case '<'               => depth += 1
+            case '>'               => depth -= 1
+            case ',' if depth == 0 => cut = i
+            case _                 => ()
+          i += 1
+        Some(inner.substring(0, cut).trim)
+
+    import org.llvm.circt.scalalib.capi.dialect.firrtl.{FirrtlBundleFieldApi, TypeApi as FirrtlTypeApi, given}
+    val bfApi    = summon[FirrtlBundleFieldApi]
+    val fTypeApi = summon[FirrtlTypeApi]
+    val opApi    = summon[org.llvm.mlir.scalalib.capi.ir.OperationApi]
+    val naApi    = summon[org.llvm.mlir.scalalib.capi.ir.NamedAttributeApi]
+
+    def parseSimpleFirrtlType(s: String): Option[org.llvm.mlir.scalalib.capi.ir.Type] =
+      s.trim.stripPrefix("const.").trim match
+        case "clock"                                       => Some(fTypeApi.getClock)
+        case "reset"                                       => Some(fTypeApi.getReset)
+        case "asyncreset"                                  => Some(fTypeApi.getAsyncReset)
+        case u if u.startsWith("uint<") && u.endsWith(">") => Some(u.slice(5, u.length - 1).toInt.getUInt)
+        case i if i.startsWith("sint<") && i.endsWith(">") => Some(i.slice(5, i.length - 1).toInt.getSInt)
+        case _                                             => None
+
+    def unwrapProbeType(t: org.llvm.mlir.scalalib.capi.ir.Type): org.llvm.mlir.scalalib.capi.ir.Type =
+      if t.isRef then extractProbeInnerText(printType(t)).flatMap(parseSimpleFirrtlType).getOrElse(t)
+      else if t.isOpenBundle || t.isBundle then
+        val n      = t.getBundleNumFields.toInt
+        var chg    = t.isOpenBundle
+        val fields = (0 until n).map { i =>
+          val f  = t.getBundleFieldByIndex(i)
+          val ft = f.getType
+          val ut = unwrapProbeType(ft)
+          if printType(ut) != printType(ft) then chg = true
+          bfApi.createFirrtlBundleField(f.getName, f.getIsFlip, ut)
+        }
+        if chg then fields.getBundle else t
+      else if t.isVector then
+        val et = t.getVectorElementType
+        val ut = unwrapProbeType(et)
+        if printType(ut) != printType(et) then ut.getVector(t.getVectorElementNum.toInt) else t
+      else t
 
     for mod <- postorder do
       val modName    = FirrtlIrUtils.moduleName(mod)
@@ -213,8 +270,15 @@ object GoldenGatePipeline:
       val toErase    = scala.collection.mutable.ArrayBuffer.empty[Operation]
       val newPortTpe = scala.collection.mutable.HashMap.empty[Int, org.llvm.mlir.scalalib.capi.ir.Type]
 
-      // 2a. Update callee instance results whose ports were unwrapped, and eliminate `firrtl.ref.resolve`
-      for op <- FirrtlIrUtils.opsIn(body) do
+      // 2a. Unwrap any module port whose type is a probe or openbundle/bundle containing probes
+      for p <- ports do
+        val ut = unwrapProbeType(p.tpe)
+        if printType(ut) != printType(p.tpe) then
+          newPortTpe(p.index) = ut
+          body.getArgument(p.index.toLong).setType(ut)
+
+      // 2b. Update callee instance results whose ports were unwrapped
+      for op <- FirrtlIrUtils.walkPreOrder(mod) do
         if op.getName.str == "firrtl.instance" then
           val callee = op.getInherentAttributeByName("moduleName").flatSymbolRefAttrGetValue
           unwrappedPorts.get(callee).foreach { portUpdates =>
@@ -225,45 +289,57 @@ object GoldenGatePipeline:
                 probeMap(valueKey(resVal)) = resVal
           }
 
-      for op <- FirrtlIrUtils.opsIn(body) do
+      // 2c. Rewrite wires/nodes/opensubfield/subfield/subindex and eliminate all firrtl.ref.* ops
+      for op <- FirrtlIrUtils.walkPreOrder(mod) do
         op.getName.str match
-          case "firrtl.ref.send"    =>
+          case "firrtl.opensubfield"                                                 =>
+            val resVal = op.getResult(0)
+            val ut     = unwrapProbeType(resVal.getType)
+            val fIdx   = op.getInherentAttributeByName("fieldIndex")
+            val sfOp   = opApi.operationCreate(
+              name = "firrtl.subfield",
+              location = FirrtlIrUtils.unknownLoc,
+              namedAttributes = Seq(naApi.namedAttributeGet("fieldIndex".identifierGet, fIdx)),
+              operands = Seq(op.getOperand(0)),
+              resultsTypes = Some(Seq(ut))
+            )
+            op.getBlock.insertOwnedOperationBefore(op, sfOp)
+            val sfRes  = sfOp.getResult(0)
+            resVal.replaceAllUsesOfWith(sfRes)
+            probeMap(valueKey(sfRes)) = sfRes
+            toErase += op
+          case "firrtl.wire" | "firrtl.node" | "firrtl.subfield" | "firrtl.subindex" =>
+            val resVal = op.getResult(0)
+            val ut     = unwrapProbeType(resVal.getType)
+            if printType(ut) != printType(resVal.getType) then
+              resVal.setType(ut)
+              probeMap(valueKey(resVal)) = resVal
+          case "firrtl.ref.send"                                                     =>
             probeMap(valueKey(op.getResult(0))) = op.getOperand(0)
             toErase += op
-          case "firrtl.ref.cast"    =>
-            val src = op.getOperand(0)
-            probeMap.get(valueKey(src)).foreach { realVal =>
-              probeMap(valueKey(op.getResult(0))) = realVal
-              toErase += op
-            }
-          case "firrtl.ref.resolve" =>
-            val src = op.getOperand(0)
-            probeMap.get(valueKey(src)).foreach { realVal =>
-              op.getResult(0).replaceAllUsesOfWith(realVal)
-              toErase += op
-            }
-          case "firrtl.ref.define"  =>
-            val dst = op.getOperand(0)
-            val src = op.getOperand(1)
-            probeMap.get(valueKey(src)).foreach { realVal =>
-              // Find which output port of `mod` is `dst`
-              val dstKey     = valueKey(dst)
-              val portIdxOpt = ports.indices.find(i => valueKey(body.getArgument(i.toLong)) == dstKey)
-              portIdxOpt.foreach { pIdx =>
-                val innerTpe = realVal.getType
-                newPortTpe(pIdx) = innerTpe
-                body.getArgument(pIdx.toLong).setType(innerTpe)
-                FirrtlIrUtils.emitConnect(
-                  body,
-                  body.getArgument(pIdx.toLong),
-                  realVal,
-                  FirrtlIrUtils.unknownLoc,
-                  before = Some(op)
-                )
-                toErase += op
-              }
-            }
-          case _                    => ()
+          case "firrtl.ref.cast"                                                     =>
+            val src     = op.getOperand(0)
+            val realVal = probeMap.getOrElse(valueKey(src), src)
+            probeMap(valueKey(op.getResult(0))) = realVal
+            toErase += op
+          case "firrtl.ref.resolve"                                                  =>
+            val src     = op.getOperand(0)
+            val realVal = probeMap.getOrElse(valueKey(src), src)
+            op.getResult(0).replaceAllUsesOfWith(realVal)
+            toErase += op
+          case "firrtl.ref.define"                                                   =>
+            val dst     = op.getOperand(0)
+            val src     = op.getOperand(1)
+            val realVal = probeMap.getOrElse(valueKey(src), src)
+            FirrtlIrUtils.emitConnect(
+              op.getBlock,
+              dst,
+              realVal,
+              FirrtlIrUtils.unknownLoc,
+              before = Some(op)
+            )
+            toErase += op
+          case _                                                                     => ()
 
       // Erase in reverse order so def-use chains remain valid during erasure
       for op <- toErase.reverse do erase(op)

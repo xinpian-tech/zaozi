@@ -106,7 +106,7 @@ object LogicAllocationParser:
     """(?i)^Bit\s+(\d+)\s+0x([0-9a-f]+)\s+(\d+)(?:\s+(?:SLR=(\d+)|SLR(\d+)\s+\d+))?\s+Block=(\S+)\s+Latch=(\S+)\s+(?:Ram=\S+\s+)?Net=(\S+)(.*)$""".r
   private val BracketLine =
     """(?i)^Bit\s+(\d+)\s+(?:0x)?([0-9a-f]+)\s+(\d+)\s+\[\s*([^\]]+?)\s*\](.*)$""".r
-  private val BitSuffixRe = """^(.+?)(?:_reg(?:_n_0)?)?(?:\[(\d+)\])?(?:_Q|_i_1)?$""".r
+  private val BitSuffixRe = """^(.+?)(?:_reg(?:_n_\d+_?|\[\d+\]_\d+)?)?(?:\[(\d+)\])?(?:_Q|_i_1)?$""".r
 
   /** Parses Vivado `.ll` text into typed [[LlBitEntry]] records (ignores header/comment lines). */
   def parse(llText: String): Vector[LlBitEntry] =
@@ -184,7 +184,7 @@ object LogicAllocationParser:
           candidates.find { case (llParent, _) =>
             omPathSegs.isEmpty || llParent.endsWith(omPathSegs)
           }
-            .orElse(if candidates.size == 1 then candidates.headOption else None)
+            .orElse(if omPathSegs.isEmpty && candidates.size == 1 then candidates.headOption else None)
 
         matched match
           case Some((_, entry)) =>

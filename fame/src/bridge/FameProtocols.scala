@@ -230,6 +230,13 @@ class FameTokenFlitBundle(flitWidth: Int) extends Bundle:
   val rx_flit  = Flipped(UInt(flitWidth))
   val rx_token = Aligned(Bool())
 
+/** Unidirectional flit stream bundle (`valid + flit`) for split Sink (`Flipped`) / Source (`Aligned`) FAME-1 channels
+  * under a Syntheke [[FameTokenFlitProtocol]] bridge, avoiding mixed-direction bundle ports on the FAME-1 boundary.
+  */
+class FameFlitStreamBundle(flitWidth: Int) extends Bundle:
+  val valid = Aligned(Bool())
+  val flit  = Aligned(UInt(flitWidth))
+
 /** Reusable Zaozi hardware bundle for a dedicated `Token + ReadyValid + Flit<W>` Telemetry Slot port. */
 class FameTelemetryBundle(flitWidth: Int) extends Bundle:
   val valid = Aligned(Bool())

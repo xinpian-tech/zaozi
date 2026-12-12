@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""
+FireSim-style Host Software for Zaozi FAME-1 Standalone DitDah32 RISC-V SoC on FPGA.
+
+Supports two AXI4-Lite host transports via a unified `SimIf` abstraction:
+  1. `--backend xdma`     : Xilinx XDMA PCIe Gen3 x16 AXI-Lite BAR0 (`/dev/xdma0_user`)
+  2. `--backend jtag-axi` : Persistent Vivado Hardware Manager JTAG-to-AXI (`jtag_axi_0`)
+
+Implements:
+  - `DramBridge`      : Syntheke `FameAxi4LiteMemBridge` host memory model (serves RISC-V binary)
+  - `UartBridge`      : Syntheke `FameUartBridge` live serial console
+  - `TelemetryDriver` : OM-driven (`fame_om.json`) `ZeroSkipRleCodec` decoder (Asserts/Covers/Printf)
+  - `SnapshotDriver`  : Freeze-Mode `FameMemDrain` + UltraScale+ `ICAPE3` capture -> `hw_snapshot.json`
+"""
+
+from __future__ import annotations
+
+import abc
+import argparse
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# AXI4-Lite Register Map (`fame_ditdah32_bridge.sv`)
+# ---------------------------------------------------------------------------
+EXPECTED_MAGIC = 0xFA4E3201
+
+REG_MAGIC            = 0x00
+REG_STATUS           = 0x04
+REG_CTRL             = 0x08
+REG_STEP_CYCLES      = 0x10
+REG_TARGET_CYCLES    = 0x14
+REG_STEP_REM         = 0x18
+REG_DRAM_RX_LO       = 0x20
+REG_DRAM_RX_HI       = 0x24
+REG_DRAM_TX_LO       = 0x28
+REG_DRAM_TX_HI       = 0x2C
+REG_DRAM_FIFO_COUNTS = 0x30
+REG_UART_RX_BYTE     = 0x34
+REG_UART_TX_BYTE     = 0x38
+REG_UART_FIFO_COUNTS = 0x3C
+REG_TEL_FLIT_LO      = 0x40
+REG_TEL_FLIT_HI      = 0x44
+REG_TEL_FIFO_COUNT   = 0x48
+REG_TEL_TOTAL_BEATS  = 0x4C
+REG_MEM_DRAIN_SEL    = 0x50
+REG_MEM_DRAIN_ADDR   = 0x54
+REG_MEM_DRAIN_WORD   = 0x58
+REG_MEM_DRAIN_LO     = 0x5C
+REG_MEM_DRAIN_HI     = 0x60
+REG_ICAP_WR_WORD     = 0x80
+REG_ICAP_EXEC_WR     = 0x84
+REG_ICAP_EXEC_RD     = 0x88
+REG_ICAP_RD_DATA     = 0x8C
+REG_ICAP_STATUS      = 0x90
+REG_ICAP_FIFO_CLR    = 0x94
+
+# CTRL bits
+CTRL_HOST_RESET       = 1 << 0
+CTRL_TARGET_RESET     = 1 << 1
+CTRL_MEM_DRAIN_EN     = 1 << 2
+CTRL_AUTO_DRAIN_TEL   = 1 << 3
+CTRL_PAUSE_ON_DRAM_TX = 1 << 4
+
+# STATUS bits
+ST_TARGET_RESET  = 1 << 0
+ST_MEM_DRAIN_EN  = 1 << 1
+ST_ICAP_AVAIL    = 1 << 2
+ST_ICAP_PRDONE   = 1 << 3
+ST_ICAP_PRERROR  = 1 << 4
+ST_DRAM_TX_EMPTY = 1 << 5
+ST_UART_TX_EMPTY = 1 << 6
+ST_TEL_EMPTY     = 1 << 7
+ST_PCIE_LNK_UP   = 1 << 8
+ST_DRAM_PAUSE    = 1 << 9
+
+
+def selectmap_bitswap32(word: int) -> int:
+    """Bit-reverse each byte of a 32-bit word for Xilinx UltraScale+ ICAPE3 SelectMAP ordering."""
+    out = 0
+    for b in range(4):
+        byte = (word >> (b * 8)) & 0xFF
+        rev = int(f"{byte:08b}"[::-1], 2)
+        out |= rev << (b * 8)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# SimIf Transport Abstraction (XDMA BAR0 or Persistent JTAG-AXI)
+# ---------------------------------------------------------------------------
+class SimIf(abc.ABC):
+    @abc.abstractmethod
+    def read32(self, addr: int) -> int:
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def write32(self, addr: int, val: int) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+    def poll_status_and_pop_dram(self) -> Tuple[int, Optional[int]]:
+        """Read STATUS; if DRAM_TX non-empty, pause step_rem=0 and pop 64-bit DRAM_TX flit."""
+        st = self.read32(REG_STATUS)
+        if (st & ST_DRAM_TX_EMPTY) == 0:
+            self.write32(REG_STEP_CYCLES, 0)
+            lo = self.read32(REG_DRAM_TX_LO)
+            hi = self.read32(REG_DRAM_TX_HI)
+            return st, ((hi << 32) | lo)
+        return st, None
+
+    def push_dram_and_step(self, flit: Optional[int], step_cycles: int) -> None:
+        """Push optional 64-bit DRAM_RX flit and resume FAME-1 stepping."""
+        if flit is not None:
+            self.write32(REG_DRAM_RX_LO, flit & 0xFFFFFFFF)
+            self.write32(REG_DRAM_RX_HI, (flit >> 32) & 0xFFFFFFFF)
+        if step_cycles > 0:
+            self.write32(REG_STEP_CYCLES, step_cycles)
+
+    def drain_uart_tx(self) -> List[int]:
+        cnt = self.read32(REG_UART_FIFO_COUNTS) & 0xFFFF
+        out: List[int] = []
+        for _ in range(cnt):
+            out.append(self.read32(REG_UART_TX_BYTE) & 0xFF)
+        return out
+
+    def drain_telemetry(self) -> List[int]:
+        cnt = self.read32(REG_TEL_FIFO_COUNT) & 0xFFFF
+        out: List[int] = []
+        for _ in range(cnt):
+            lo = self.read32(REG_TEL_FLIT_LO)
+            hi = self.read32(REG_TEL_FLIT_HI)
+            out.append((hi << 32) | lo)
+        return out
+
+    def drain_sram_words(self, sel: int, depth: int) -> List[int]:
+        self.write32(REG_MEM_DRAIN_SEL, sel)
+        self.write32(REG_MEM_DRAIN_WORD, 0)
+        words: List[int] = []
+        for addr in range(depth):
+            self.write32(REG_MEM_DRAIN_ADDR, addr)
+            lo = self.read32(REG_MEM_DRAIN_LO)
+            hi = self.read32(REG_MEM_DRAIN_HI)
+            words.append((hi << 32) | lo)
+        return words
+
+    def icap_capture_frame(self, far: int, rd_words: int = 220) -> List[int]:
+        self.write32(REG_ICAP_FIFO_CLR, 1)
+        cmds = [
+            0xFFFFFFFF,
+            0xAA995566,
+            0x20000000,
+            0x3000C001,
+            0x00800000,
+            0x30030001,
+            0x00800000,
+            0x20000000,
+            0x20000000,
+            0x30002001,
+            far & 0xFFFFFFFF,
+            0x30008001,
+            0x00000004,
+            0x20000000,
+            0x28006000,
+            0x48000000 | (rd_words & 0x07FFFFFF),
+            0x20000000,
+            0x20000000,
+        ]
+        for w in cmds:
+            self.write32(REG_ICAP_WR_WORD, selectmap_bitswap32(w))
+        self.write32(REG_ICAP_EXEC_WR, 1)
+        self._icap_wait_idle()
+
+        self.write32(REG_ICAP_EXEC_RD, rd_words)
+        st = self._icap_wait_idle()
+        captured = (st >> 16) & 0x3FF
+        raw = [self.read32(REG_ICAP_RD_DATA) for _ in range(captured)]
+
+        self.write32(REG_ICAP_FIFO_CLR, 1)
+        desync = [
+            0x20000000,
+            0x3000C001,
+            0x00800000,
+            0x30030001,
+            0x00000000,
+            0x30008001,
+            0x0000000D,
+            0x20000000,
+            0x20000000,
+        ]
+        for w in desync:
+            self.write32(REG_ICAP_WR_WORD, selectmap_bitswap32(w))
+        self.write32(REG_ICAP_EXEC_WR, 1)
+        self._icap_wait_idle()
+        return raw
+
+    def _icap_wait_idle(self) -> int:
+        for _ in range(200):
+            st = self.read32(REG_ICAP_STATUS)
+            if (st & 0x8) == 0:
+                return st
+            time.sleep(0.005)
+        raise TimeoutError("Timed out waiting for ICAPE3 sequencer idle")
+
+
+class XdmaSimIf(SimIf):
+    """Direct PCIe Gen3 x16 AXI4-Lite BAR0 transport over Linux Xilinx XDMA `/dev/xdma0_user`."""
+
+    def __init__(self, device: str = "/dev/xdma0_user", base_offset: int = 0) -> None:
+        self.device = device
+        self.base_offset = base_offset
+        self.fd = os.open(device, os.O_RDWR | os.O_SYNC)
+
+    def read32(self, addr: int) -> int:
+        raw = os.pread(self.fd, 4, self.base_offset + addr)
+        return struct.unpack("<I", raw)[0]
+
+    def write32(self, addr: int, val: int) -> None:
+        os.pwrite(self.fd, struct.pack("<I", val & 0xFFFFFFFF), self.base_offset + addr)
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+
+class JtagAxiSimIf(SimIf):
+    """Persistent Vivado Hardware Manager JTAG-to-AXI (`jtag_axi_0`) transport with batched Tcl helpers."""
+
+    TCL_PREAMBLE = r"""
+proc fame_wr {addr val} {
+  global fame_axi
+  set a [format "%08x" $addr]
+  set v [format "%08x" [expr {$val & 0xFFFFFFFF}]]
+  create_hw_axi_txn -force _w $fame_axi -type write -address $a -data $v
+  run_hw_axi -quiet [get_hw_axi_txns _w]
+}
+
+proc fame_rd {addr} {
+  global fame_axi
+  set a [format "%08x" $addr]
+  create_hw_axi_txn -force _r $fame_axi -type read -address $a
+  run_hw_axi -quiet [get_hw_axi_txns _r]
+  return [expr {"0x[get_property DATA [get_hw_axi_txns _r]]"}]
+}
+
+proc fame_bitswap32 {w} {
+  set out 0
+  for {set b 0} {$b < 4} {incr b} {
+    set byte [expr {($w >> ($b * 8)) & 0xFF}]
+    set rev 0
+    for {set i 0} {$i < 8} {incr i} {
+      set rev [expr {($rev << 1) | (($byte >> $i) & 1)}]
+    }
+    set out [expr {$out | ($rev << ($b * 8))}]
+  }
+  return $out
+}
+
+proc fame_poll_dram {} {
+  set st [fame_rd 0x04]
+  if {($st & 0x20) == 0} {
+    fame_wr 0x10 0
+    set lo [fame_rd 0x28]
+    set hi [fame_rd 0x2C]
+    return [format "%08x 1 %08x %08x" $st $hi $lo]
+  }
+  return [format "%08x 0 0 0" $st]
+}
+
+proc fame_push_and_step {has_flit hi lo step_cyc} {
+  if {$has_flit} {
+    fame_wr 0x20 $lo
+    fame_wr 0x24 $hi
+  }
+  if {$step_cyc > 0} {
+    fame_wr 0x10 $step_cyc
+  }
+  return "OK"
+}
+
+proc fame_drain_uart {} {
+  set cnt [expr {[fame_rd 0x3C] & 0xFFFF}]
+  set res [list]
+  for {set i 0} {$i < $cnt} {incr i} {
+    lappend res [format "%02x" [expr {[fame_rd 0x38] & 0xFF}]]
+  }
+  return [join $res " "]
+}
+
+proc fame_drain_tel {} {
+  set cnt [expr {[fame_rd 0x48] & 0xFFFF}]
+  set res [list]
+  for {set i 0} {$i < $cnt} {incr i} {
+    set lo [fame_rd 0x40]
+    set hi [fame_rd 0x44]
+    lappend res [format "%08x%08x" $hi $lo]
+  }
+  return [join $res " "]
+}
+
+proc fame_drain_sram {sel depth} {
+  fame_wr 0x50 $sel
+  fame_wr 0x58 0
+  set res [list]
+  for {set a 0} {$a < $depth} {incr a} {
+    fame_wr 0x54 $a
+    set lo [fame_rd 0x5C]
+    set hi [fame_rd 0x60]
+    lappend res [format "%08x%08x" $hi $lo]
+  }
+  return [join $res " "]
+}
+
+proc fame_icap_wait {} {
+  for {set i 0} {$i < 200} {incr i} {
+    set st [fame_rd 0x90]
+    if {($st & 0x8) == 0} { return $st }
+    after 5
+  }
+  error "ICAPE3 timeout"
+}
+
+proc fame_icap_frame {far rd_words} {
+  fame_wr 0x94 1
+  set type2 [expr {0x48000000 | $rd_words}]
+  set cmds [list 0xFFFFFFFF 0xAA995566 0x20000000 0x3000C001 0x00800000 0x30030001 0x00800000 0x20000000 0x20000000 0x30002001 $far 0x30008001 0x00000004 0x20000000 0x28006000 $type2 0x20000000 0x20000000]
+  foreach w $cmds { fame_wr 0x80 [fame_bitswap32 $w] }
+  fame_wr 0x84 1
+  fame_icap_wait
+  fame_wr 0x88 $rd_words
+  set st [fame_icap_wait]
+  set cnt [expr {($st >> 16) & 0x3FF}]
+  set out [list]
+  for {set k 0} {$k < $cnt} {incr k} {
+    lappend out [format "%08x" [fame_rd 0x8C]]
+  }
+  fame_wr 0x94 1
+  foreach w {0x20000000 0x3000C001 0x00800000 0x30030001 0x00000000 0x30008001 0x0000000D 0x20000000 0x20000000} {
+    fame_wr 0x80 [fame_bitswap32 $w]
+  }
+  fame_wr 0x84 1
+  fame_icap_wait
+  return [join $out " "]
+}
+"""
+
+    def __init__(
+        self,
+        vivado_cmd: str = "vivado -mode tcl -nolog -nojournal",
+        bit_file: Optional[str] = None,
+        ltx_file: Optional[str] = None,
+        device_pattern: str = "xcvu13p*",
+    ) -> None:
+        self._seq = 0
+        self.proc = subprocess.Popen(
+            ["bash", "-lc", vivado_cmd],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        # Wait for Vivado Tcl prompt and load helper procs
+        self._eval_tcl(self.TCL_PREAMBLE + "\nreturn READY")
+
+        init_lines = [
+            "open_hw_manager",
+            "connect_hw_server -allow_non_jtag",
+            "open_hw_target",
+            f"set _dev [lindex [get_hw_devices {device_pattern}] 0]",
+            'if {$_dev eq ""} { error "No matching FPGA device found" }',
+        ]
+        if ltx_file:
+            init_lines.append(f'set_property PROBES.FILE "{ltx_file}" $_dev')
+        if bit_file:
+            init_lines.append(f'set_property PROGRAM.FILE "{bit_file}" $_dev')
+            init_lines.append("program_hw_devices $_dev")
+        init_lines += [
+            "refresh_hw_device $_dev",
+            "set fame_axi [lindex [get_hw_axis] 0]",
+            'if {$fame_axi eq ""} { error "No hw_axi (jtag_axi_0) found" }',
+            "return $fame_axi",
+        ]
+        axi_name = self._eval_tcl("\n".join(init_lines))
+        print(f"[JtagAxiSimIf] Connected to {axi_name}")
+
+    def _eval_tcl(self, script: str) -> str:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self._seq += 1
+        tag = f"__FAME_RESP_{self._seq}__"
+        wrapped = (
+            "set _fame_rc [catch {\n"
+            + script
+            + "\n} _fame_res]\n"
+            + "if {$_fame_rc == 1} {\n"
+            + f'  puts "{tag} ERR $_fame_res"\n'
+            + "} else {\n"
+            + f'  puts "{tag} OK $_fame_res"\n'
+            + "}\n"
+            + "flush stdout\n"
+        )
+        self.proc.stdin.write(wrapped)
+        self.proc.stdin.flush()
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("Vivado Tcl subprocess terminated unexpectedly")
+            s = line.strip()
+            if s.startswith(tag):
+                rest = s[len(tag) :].strip()
+                if rest.startswith("ERR "):
+                    raise RuntimeError(f"Vivado Tcl error: {rest[4:]}")
+                if rest.startswith("OK"):
+                    return rest[2:].strip()
+                return rest
+
+    def read32(self, addr: int) -> int:
+        out = self._eval_tcl(f"format %08x [fame_rd {addr}]")
+        return int(out, 16)
+
+    def write32(self, addr: int, val: int) -> None:
+        self._eval_tcl(f"fame_wr {addr} {val & 0xFFFFFFFF}; return OK")
+
+    def poll_status_and_pop_dram(self) -> Tuple[int, Optional[int]]:
+        parts = self._eval_tcl("fame_poll_dram").split()
+        st = int(parts[0], 16)
+        has_flit = int(parts[1]) != 0
+        if has_flit:
+            hi = int(parts[2], 16)
+            lo = int(parts[3], 16)
+            return st, ((hi << 32) | lo)
+        return st, None
+
+    def push_dram_and_step(self, flit: Optional[int], step_cycles: int) -> None:
+        if flit is None:
+            self._eval_tcl(f"fame_push_and_step 0 0 0 {step_cycles}")
+        else:
+            hi = (flit >> 32) & 0xFFFFFFFF
+            lo = flit & 0xFFFFFFFF
+            self._eval_tcl(f"fame_push_and_step 1 {hi} {lo} {step_cycles}")
+
+    def drain_uart_tx(self) -> List[int]:
+        out = self._eval_tcl("fame_drain_uart")
+        return [int(tok, 16) for tok in out.split()] if out else []
+
+    def drain_telemetry(self) -> List[int]:
+        out = self._eval_tcl("fame_drain_tel")
+        return [int(tok, 16) for tok in out.split()] if out else []
+
+    def drain_sram_words(self, sel: int, depth: int) -> List[int]:
+        out = self._eval_tcl(f"fame_drain_sram {sel} {depth}")
+        return [int(tok, 16) for tok in out.split()] if out else []
+
+    def icap_capture_frame(self, far: int, rd_words: int = 220) -> List[int]:
+        out = self._eval_tcl(f"fame_icap_frame {far & 0xFFFFFFFF} {rd_words}")
+        return [int(tok, 16) for tok in out.split()] if out else []
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write("close_hw_manager\nexit\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=10)
+            except Exception:
+                self.proc.kill()
+
+
+# ---------------------------------------------------------------------------
+# Syntheke Functional DRAM Bridge (`FameAxi4LiteMemBridge`)
+# ---------------------------------------------------------------------------
+class DramBridge:
+    TX_READ_REQ   = 0
+    TX_WRITE_ADDR = 1
+    TX_WRITE_DATA = 2
+    RX_READ_RESP  = 0
+    RX_WRITE_RESP = 1
+
+    def __init__(self, mem_bytes: int = 1 << 20, base_addr: int = 0x00000000) -> None:
+        self.base_addr = base_addr
+        self.mem = bytearray(mem_bytes)
+        self.have_aw = False
+        self.have_w = False
+        self.pending_aw = 0
+        self.pending_wdata = 0
+        self.pending_wstrb = 0
+        self.reads = 0
+        self.writes = 0
+
+    def load_binary(self, path: Path, offset: int = 0) -> int:
+        data = path.read_bytes()
+        if offset + len(data) > len(self.mem):
+            raise ValueError(f"Binary {path} ({len(data)}B) exceeds DRAM size ({len(self.mem)}B)")
+        self.mem[offset : offset + len(data)] = data
+        return len(data)
+
+    def _read_word(self, addr: int) -> int:
+        off = (addr - self.base_addr) & ~0x3
+        if 0 <= off <= len(self.mem) - 4:
+            return struct.unpack_from("<I", self.mem, off)[0]
+        return 0
+
+    def _write_word(self, addr: int, data: int, strb: int) -> None:
+        off = (addr - self.base_addr) & ~0x3
+        if 0 <= off <= len(self.mem) - 4:
+            for i in range(4):
+                if (strb >> i) & 1:
+                    self.mem[off + i] = (data >> (i * 8)) & 0xFF
+
+    def handle_tx_flit(self, flit: int) -> Optional[int]:
+        op = (flit >> 62) & 0x3
+        if op == self.TX_READ_REQ:
+            addr = flit & 0xFFFFFFFF
+            rdata = self._read_word(addr)
+            self.reads += 1
+            return (self.RX_READ_RESP << 62) | (rdata & 0xFFFFFFFF)
+        elif op == self.TX_WRITE_ADDR:
+            self.pending_aw = flit & 0xFFFFFFFF
+            self.have_aw = True
+        elif op == self.TX_WRITE_DATA:
+            self.pending_wstrb = (flit >> 32) & 0xF
+            self.pending_wdata = flit & 0xFFFFFFFF
+            self.have_w = True
+
+        if self.have_aw and self.have_w:
+            self._write_word(self.pending_aw, self.pending_wdata, self.pending_wstrb)
+            self.have_aw = False
+            self.have_w = False
+            self.writes += 1
+            return self.RX_WRITE_RESP << 62
+        return None
+
+
+# ---------------------------------------------------------------------------
+# OM-Driven Telemetry Decoder (`ZeroSkipRleCodec`)
+# Flit layout (W = 64):
+#   [63:62] kind: 00 = IdleSync, 01 = Assert/LtlAssert, 10 = Cover, 11 = Print
+#   [61:46] delta_cycles (16-bit zero-skip delta since previous flit)
+#   [45:0]  payload (Assert/Cover bitmask, or Print: [45:35] printId + [34:0] packed arg bits)
+# ---------------------------------------------------------------------------
+class TelemetryDriver:
+    def __init__(self, om_path: Path, print_trace: bool = False) -> None:
+        self.om = json.loads(om_path.read_text())
+        self.print_trace = print_trace
+        self.assert_labels: List[str] = []
+        self.cover_labels: List[str] = []
+        for ev in self.om.get("events", []):
+            if ev["kind"] == "Cover":
+                self.cover_labels.append(ev["label"])
+            else:
+                self.assert_labels.append(ev["label"])
+        self.prints: Dict[int, dict] = {p["id"]: p for p in self.om.get("prints", [])}
+
+        self.total_flits = 0
+        self.idle_syncs = 0
+        self.assert_failures: List[Tuple[int, str]] = []
+        self.cover_hits: Dict[str, int] = {}
+        self.retired_pcs: List[int] = []
+        self.print_count = 0
+        self._reconstructed_cycle = 0
+
+    def consume_flit(self, flit: int) -> None:
+        self.total_flits += 1
+        kind = (flit >> 62) & 0x3
+        delta = (flit >> 46) & 0xFFFF
+        payload = flit & ((1 << 46) - 1)
+        self._reconstructed_cycle += delta + 1
+
+        if kind == 0:
+            self.idle_syncs += 1
+        elif kind == 1:
+            for i, label in enumerate(self.assert_labels[:46]):
+                if (payload >> i) & 1:
+                    self.assert_failures.append((self._reconstructed_cycle, label))
+                    print(f"[Telemetry] ASSERT FAILED: cyc={self._reconstructed_cycle} label={label} (mask=0x{payload:x})")
+        elif kind == 2:
+            for i, label in enumerate(self.cover_labels[:46]):
+                if (payload >> i) & 1:
+                    self.cover_hits[label] = self.cover_hits.get(label, 0) + 1
+        elif kind == 3:
+            self.print_count += 1
+            pid = (payload >> 35) & 0x7FF
+            pc = payload & 0xFFFFFFFF
+            self.retired_pcs.append(pc)
+            if self.print_trace:
+                pinfo = self.prints.get(pid)
+                fmt = pinfo["formatString"].strip() if pinfo else "retire pc=0x%08x"
+                print(f"[Trace cyc={self._reconstructed_cycle}] {fmt % pc}")
+
+
+# ---------------------------------------------------------------------------
+# Main FireSim Host Driver Loop
+# ---------------------------------------------------------------------------
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Zaozi FAME-1 FireSim Host for Standalone DitDah32 RISC-V Core")
+    ap.add_argument("--backend", choices=["xdma", "jtag-axi"], default="jtag-axi")
+    ap.add_argument("--xdma-dev", default="/dev/xdma0_user")
+    ap.add_argument("--vivado-cmd", default="module load xilinx/vivado/2026.2 && XILINXD_LICENSE_FILE=/tmp/xilinx-vivado.lic vivado -mode tcl -nolog -nojournal")
+    ap.add_argument("--program", default=None, help="Bitstream (.bit) to program before running (jtag-axi only)")
+    ap.add_argument("--probes", default=None, help="Debug probes (.ltx) file (jtag-axi only)")
+    ap.add_argument("--image", required=True, help="Flat RV32E/I binary image (e.g. hello.bin)")
+    ap.add_argument("--om", required=True, help="Golden Gate FAME OM JSON (fame_om.json)")
+    ap.add_argument("--plan", default=None, help="Optional SnapshotPlan JSON from `Main plan` for ICAPE3 capture")
+    ap.add_argument("--fars", nargs="*", default=[], help="Optional explicit hex SLR1 FAR list for ICAPE3 capture")
+    ap.add_argument("--max-fars", type=int, default=0, help="Limit number of captured FARs (0 = all in plan)")
+    ap.add_argument("--sram-depth", type=int, default=256, help="ScratchpadSram depth to drain via FameMemDrain")
+    ap.add_argument("--snapshot-out", default=None, help="Write hw_snapshot.json for `Main decode`")
+    ap.add_argument("--max-steps", type=int, default=600, help="Safety bound on FAME-1 host bridge steps")
+    ap.add_argument("--step-quantum", type=int, default=20, help="Target cycles per FAME-1 quantum (models DRAM latency)")
+    ap.add_argument("--post-hello-steps", type=int, default=20, help="Extra steps after UART newline so SRAM[4] & done: settle")
+    ap.add_argument("--print-trace", action="store_true", help="Print every decoded retired PC from telemetry")
+    args = ap.parse_args()
+
+    dram = DramBridge(mem_bytes=1 << 20)
+    img_bytes = dram.load_binary(Path(args.image))
+    tel = TelemetryDriver(Path(args.om), print_trace=args.print_trace)
+    print(f"[Host] Loaded {args.image} ({img_bytes} bytes) into Host DRAM Bridge")
+    print(f"[Host] Loaded OM: {len(tel.assert_labels)} asserts, "
+          f"{len(tel.cover_labels)} covers, {len(tel.prints)} prints")
+
+    if args.backend == "xdma":
+        simif: SimIf = XdmaSimIf(args.xdma_dev)
+    else:
+        simif = JtagAxiSimIf(vivado_cmd=args.vivado_cmd, bit_file=args.program, ltx_file=args.probes)
+
+    try:
+        # 1. Verify Hardware Bridge Magic & Status
+        magic = simif.read32(REG_MAGIC)
+        status = simif.read32(REG_STATUS)
+        print(f"[FPGA] MAGIC=0x{magic:08x} STATUS=0x{status:08x} "
+              f"(pcie_lnk_up={(status >> 8) & 1}, icap_avail={(status >> 2) & 1})")
+        if magic != EXPECTED_MAGIC:
+            raise RuntimeError(f"MAGIC mismatch: got 0x{magic:08x}, expected 0x{EXPECTED_MAGIC:08x}")
+
+        # 2. Reset Host Bridge & Step 8 Target Cycles in Target Reset
+        base_ctrl = CTRL_AUTO_DRAIN_TEL
+        simif.write32(REG_CTRL, base_ctrl | CTRL_HOST_RESET | CTRL_TARGET_RESET)
+        simif.write32(REG_CTRL, base_ctrl | CTRL_TARGET_RESET)
+        simif.write32(REG_STEP_CYCLES, 8)
+        for _ in range(50):
+            if simif.read32(REG_STEP_REM) == 0:
+                break
+            time.sleep(0.005)
+        simif.write32(REG_CTRL, base_ctrl)  # Release target reset!
+
+        # 3. Run Standalone DitDah32 Core with Deterministic FAME-1 Quantum Stepping + DRAM/UART/Telemetry Bridges
+        t0 = time.time()
+        uart_chars: List[str] = []
+        hello_seen = False
+        post_hello_rem = args.post_hello_steps
+
+        print("[UART] Live output: ", end="", flush=True)
+        for step_idx in range(args.max_steps):
+            simif.write32(REG_STEP_CYCLES, args.step_quantum)
+            st, tx_flit = simif.poll_status_and_pop_dram()
+            if tx_flit is not None:
+                rx_flit = dram.handle_tx_flit(tx_flit)
+                simif.push_dram_and_step(rx_flit, 0)
+
+            if (st & ST_UART_TX_EMPTY) == 0:
+                for ch in simif.drain_uart_tx():
+                    c = chr(ch)
+                    uart_chars.append(c)
+                    print(c, end="", flush=True)
+                    if "".join(uart_chars).endswith("hello world\n") and not hello_seen:
+                        hello_seen = True
+
+            if step_idx % 32 == 0:
+                for f in simif.drain_telemetry():
+                    tel.consume_flit(f)
+
+            if hello_seen:
+                post_hello_rem -= 1
+                if post_hello_rem <= 0:
+                    break
+
+        # Final freeze & drain of UART + Telemetry FIFOs
+        simif.write32(REG_STEP_CYCLES, 0)
+        for ch in simif.drain_uart_tx():
+            c = chr(ch)
+            uart_chars.append(c)
+            print(c, end="", flush=True)
+        for f in simif.drain_telemetry():
+            tel.consume_flit(f)
+
+        elapsed = time.time() - t0
+        final_cycles = simif.read32(REG_TARGET_CYCLES)
+        tel_hw_beats = simif.read32(REG_TEL_TOTAL_BEATS)
+        uart_str = "".join(uart_chars)
+        if not uart_str.endswith("\n"):
+            print()
+
+        print(f"\n=== Real VU13P DitDah32 Execution Summary ({elapsed:.2f}s) ===")
+        print(f"Target Cycles       : {final_cycles}")
+        print(f"DRAM Bridge         : reads={dram.reads} writes={dram.writes}")
+        print(f"UART Captured       : {uart_str!r}")
+        print(f"Telemetry Slot      : hw_beats={tel_hw_beats} decoded_flits={tel.total_flits} "
+              f"prints={tel.print_count} assert_fails={len(tel.assert_failures)} "
+              f"uart_tx_byte_covers={tel.cover_hits.get('uart_tx_byte', 0)}")
+        if tel.retired_pcs:
+            print(f"Retired PC Trace    : first=0x{tel.retired_pcs[0]:08x} last=0x{tel.retired_pcs[-1]:08x} "
+                  f"(total={len(tel.retired_pcs)})")
+
+        # 4. Freeze-Mode FameMemDrain on ScratchpadSram (0x2000_0000) + Interlock Check
+        simif.write32(REG_CTRL, base_ctrl | CTRL_MEM_DRAIN_EN)
+        simif.write32(REG_STEP_CYCLES, 1)
+        time.sleep(0.01)
+        cyc_frozen = simif.read32(REG_TARGET_CYCLES)
+        rem_frozen = simif.read32(REG_STEP_REM)
+        simif.write32(REG_STEP_CYCLES, 0)
+        print(f"Freeze Interlock    : target_cycles={cyc_frozen} (expected {final_cycles}), step_rem={rem_frozen} (expected 1)")
+
+        sram_words = simif.drain_sram_words(sel=0, depth=args.sram_depth)
+        simif.write32(REG_CTRL, base_ctrl)
+        print("FameMemDrain SRAM   : " + " ".join(f"[{i}]=0x{sram_words[i] & 0xFFFFFFFF:08x}" for i in range(min(5, len(sram_words)))))
+
+        # 5. UltraScale+ ICAPE3 Readback Capture (SLR1 FAR frames)
+        far_list: List[int] = []
+        if args.plan:
+            plan_js = json.loads(Path(args.plan).read_text())
+            for fr in plan_js.get("farFrames", []):
+                if fr.get("slr", 1) == 1:
+                    far_list.append(int(fr["far"], 16))
+        for fh in args.fars:
+            v = int(fh, 16)
+            if v not in far_list:
+                far_list.append(v)
+        if args.max_fars > 0:
+            far_list = far_list[: args.max_fars]
+
+        raw_icap_captures = []
+        if far_list:
+            print(f"[ICAPE3] Capturing {len(far_list)} SLR1 configuration frames (220 words/frame)...")
+            t_icap = time.time()
+            for idx, far in enumerate(far_list):
+                raw = simif.icap_capture_frame(far, rd_words=220)
+                raw_icap_captures.append({
+                    "slr": 1,
+                    "far": f"0x{far:08x}",
+                    "words": [f"0x{w:08x}" for w in raw],
+                })
+                if (idx + 1) % 10 == 0 or (idx + 1) == len(far_list):
+                    print(f"  ICAPE3 progress: {idx + 1}/{len(far_list)} frames ({time.time() - t_icap:.1f}s)")
+
+        if args.snapshot_out:
+            snap_payload = {
+                "targetCycle": final_cycles,
+                "framesAreBitSwapped": True,
+                "memories": {"0": [f"0x{w:016x}" for w in sram_words]},
+                "rawIcapCaptures": raw_icap_captures,
+            }
+            Path(args.snapshot_out).write_text(json.dumps(snap_payload, indent=2) + "\n")
+            print(f"[Snapshot] Wrote {args.snapshot_out}")
+
+        # 6. End-to-End Hardware Assertions
+        expected_sram = [0xCAFEBABE, 0x1337C0DE, 0xFA4E0001, 0x12345678, 0xDEADBEEF]
+        ok = True
+        if uart_str != "hello world\n":
+            print(f"FAIL: UART output mismatch: got {uart_str!r}, expected 'hello world\\n'", file=sys.stderr)
+            ok = False
+        if len(tel.assert_failures) != 0:
+            print(f"FAIL: Unexpected LTL assertion failures: {tel.assert_failures}", file=sys.stderr)
+            ok = False
+        if tel.cover_hits.get("uart_tx_byte", 0) < 12:
+            print(f"FAIL: Expected >= 12 uart_tx_byte covers, got {tel.cover_hits.get('uart_tx_byte', 0)}", file=sys.stderr)
+            ok = False
+        if not tel.retired_pcs or tel.retired_pcs[0] != 0x00000000 or tel.retired_pcs[-1] != 0x00000080:
+            print(f"FAIL: Unexpected retired PC range: {tel.retired_pcs[:3]} .. {tel.retired_pcs[-3:]}", file=sys.stderr)
+            ok = False
+        if cyc_frozen != final_cycles or rem_frozen != 1:
+            print("FAIL: Freeze-mode hardware interlock check failed!", file=sys.stderr)
+            ok = False
+        for idx, exp in enumerate(expected_sram):
+            got = sram_words[idx] & 0xFFFFFFFF
+            if got != exp:
+                print(f"FAIL: FameMemDrain SRAM[{idx}]=0x{got:08x}, expected 0x{exp:08x}", file=sys.stderr)
+                ok = False
+
+        if not ok:
+            return 1
+        print("\nPASS: Standalone DitDah32 RISC-V Core + Syntheke Bridges + Telemetry + FameMemDrain + ICAPE3 verified on VU13P!")
+        return 0
+    finally:
+        simif.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -858,4 +858,36 @@ object GoldenGatePassSpec extends TestSuite:
         assert(tbSv.contains("$fsdbDumpfile"))
         assert(tbSv.contains("`include \"init_state.sv\""))
       finally os.remove.all(bundleDir)
+
+    test(
+      "8. Standard Syntheke Functional Bridges (FameAxi4LiteMemBridge + FameUartBridge) & Simulation Probe Lowering"
+    ):
+      withContext:
+        val mod                                                        = summon[MlirModuleApi].moduleCreateEmpty(FirrtlIrUtils.unknownLoc)
+        val circuit                                                    = summon[CircuitApi].op("StdBridgeTestTop")
+        mod.getBody.appendOwnedOperation(circuit.operation)
+        given org.llvm.circt.scalalib.dialect.firrtl.operation.Circuit = circuit
+        val noopDefs                                                   = new org.llvm.circt.scalalib.dialect.firrtl.ModuleDefinitions:
+          def define(
+            name:              String,
+            owner:             AnyRef,
+            hardwareParameter: ujson.Value
+          )(module:            => MlirModule
+          )(
+            using Arena
+          ): Unit = ()
+        val dramP                                                      = FameAxi4LiteMemBridgeParam(64)
+        val uartP                                                      = FameUartBridgeParam(divisor = 16, flitWidth = 64)
+        me.jiuyang.zaozi.default.Elaborate.withDefinitions(noopDefs):
+          FameAxi4LiteMemBridge.appendModule(dramP)
+          FameUartBridge.appendModule(uartP)
+        val buf     = new StringBuilder
+        mod.getOperation.print(s => buf.append(s))
+        val mlirTxt = buf.toString
+        assert(mlirTxt.contains(FameAxi4LiteMemBridge.moduleName(dramP)))
+        assert(mlirTxt.contains(FameUartBridge.moduleName(uartP)))
+        assert(mlirTxt.contains("ar_valid"))
+        assert(mlirTxt.contains("serial_tx"))
+        assert(mlirTxt.contains("serial_rx"))
+        assert(mlirTxt.contains("flit: uint<64>"))
 end GoldenGatePassSpec
