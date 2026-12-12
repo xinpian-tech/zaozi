@@ -51,9 +51,16 @@ module fame_ditdah32_top (
   wire        xdma_axil_bvalid, xdma_axil_bready, xdma_axil_arvalid, xdma_axil_arready;
   wire        xdma_axil_rvalid, xdma_axil_rready;
 
-  wire [511:0] axis_loop_tdata;
-  wire [63:0]  axis_loop_tkeep;
-  wire         axis_loop_tlast, axis_loop_tvalid, axis_loop_tready;
+  // 512-bit XDMA H2C & C2H AXI-Stream Channels (250 MHz xdma_aclk <-> 100 MHz host_clk via async AXIS CDC)
+  wire [511:0] xdma_h2c_tdata, xdma_c2h_tdata;
+  wire [63:0]  xdma_h2c_tkeep, xdma_c2h_tkeep;
+  wire         xdma_h2c_tlast, xdma_h2c_tvalid, xdma_h2c_tready;
+  wire         xdma_c2h_tlast, xdma_c2h_tvalid, xdma_c2h_tready;
+
+  wire [511:0] h_h2c_tdata, h_c2h_tdata;
+  wire [63:0]  h_h2c_tkeep, h_c2h_tkeep;
+  wire         h_h2c_tlast, h_h2c_tvalid, h_h2c_tready;
+  wire         h_c2h_tlast, h_c2h_tvalid, h_c2h_tready;
 
   xdma_0 u_xdma (
     .sys_clk                  (pcie_refclk_div2),
@@ -96,16 +103,35 @@ module fame_ditdah32_top (
     .cfg_mgmt_read            (1'b0),
     .cfg_mgmt_read_data       (),
     .cfg_mgmt_read_write_done (),
-    .s_axis_c2h_tdata_0       (axis_loop_tdata),
-    .s_axis_c2h_tlast_0       (axis_loop_tlast),
-    .s_axis_c2h_tvalid_0      (axis_loop_tvalid),
-    .s_axis_c2h_tready_0      (axis_loop_tready),
-    .s_axis_c2h_tkeep_0       (axis_loop_tkeep),
-    .m_axis_h2c_tdata_0       (axis_loop_tdata),
-    .m_axis_h2c_tlast_0       (axis_loop_tlast),
-    .m_axis_h2c_tvalid_0      (axis_loop_tvalid),
-    .m_axis_h2c_tready_0      (axis_loop_tready),
-    .m_axis_h2c_tkeep_0       (axis_loop_tkeep)
+    .s_axis_c2h_tdata_0       (xdma_c2h_tdata),
+    .s_axis_c2h_tlast_0       (xdma_c2h_tlast),
+    .s_axis_c2h_tvalid_0      (xdma_c2h_tvalid),
+    .s_axis_c2h_tready_0      (xdma_c2h_tready),
+    .s_axis_c2h_tkeep_0       (xdma_c2h_tkeep),
+    .m_axis_h2c_tdata_0       (xdma_h2c_tdata),
+    .m_axis_h2c_tlast_0       (xdma_h2c_tlast),
+    .m_axis_h2c_tvalid_0      (xdma_h2c_tvalid),
+    .m_axis_h2c_tready_0      (xdma_h2c_tready),
+    .m_axis_h2c_tkeep_0       (xdma_h2c_tkeep)
+  );
+
+  // Async 512-bit AXI-Stream CDC: XDMA H2C (250 MHz -> 100 MHz) & C2H (100 MHz -> 250 MHz)
+  axis_clock_converter_0 u_h2c_cdc (
+    .s_axis_aclk    (xdma_aclk),       .s_axis_aresetn (xdma_aresetn),
+    .s_axis_tdata   (xdma_h2c_tdata),  .s_axis_tkeep   (xdma_h2c_tkeep),
+    .s_axis_tlast   (xdma_h2c_tlast),  .s_axis_tvalid  (xdma_h2c_tvalid), .s_axis_tready (xdma_h2c_tready),
+    .m_axis_aclk    (host_clk),        .m_axis_aresetn (host_rst_n),
+    .m_axis_tdata   (h_h2c_tdata),     .m_axis_tkeep   (h_h2c_tkeep),
+    .m_axis_tlast   (h_h2c_tlast),     .m_axis_tvalid  (h_h2c_tvalid),    .m_axis_tready (h_h2c_tready)
+  );
+
+  axis_clock_converter_0 u_c2h_cdc (
+    .s_axis_aclk    (host_clk),        .s_axis_aresetn (host_rst_n),
+    .s_axis_tdata   (h_c2h_tdata),     .s_axis_tkeep   (h_c2h_tkeep),
+    .s_axis_tlast   (h_c2h_tlast),     .s_axis_tvalid  (h_c2h_tvalid),    .s_axis_tready (h_c2h_tready),
+    .m_axis_aclk    (xdma_aclk),       .m_axis_aresetn (xdma_aresetn),
+    .m_axis_tdata   (xdma_c2h_tdata),  .m_axis_tkeep   (xdma_c2h_tkeep),
+    .m_axis_tlast   (xdma_c2h_tlast),  .m_axis_tvalid  (xdma_c2h_tvalid), .m_axis_tready (xdma_c2h_tready)
   );
 
   (* ASYNC_REG = "TRUE" *) reg [1:0] lnk_up_sync_r = 2'b00;
@@ -219,13 +245,17 @@ module fame_ditdah32_top (
   assign br_rready      = rd_busy && (rd_sel ? jtag_rready : pcie_h_rready);
 
   fame_ditdah32_bridge u_bridge (
-    .clk            (host_clk),
-    .rst_n          (host_rst_n),
-    .pcie_lnk_up    (lnk_up_sync_r[1]),
-    .s_axil_awaddr  (br_awaddr),  .s_axil_awvalid (br_awvalid), .s_axil_awready (br_awready),
-    .s_axil_wdata   (br_wdata),   .s_axil_wstrb   (br_wstrb),   .s_axil_wvalid  (br_wvalid), .s_axil_wready (br_wready),
-    .s_axil_bresp   (br_bresp),   .s_axil_bvalid  (br_bvalid),  .s_axil_bready  (br_bready),
-    .s_axil_araddr  (br_araddr),  .s_axil_arvalid (br_arvalid), .s_axil_arready (br_arready),
-    .s_axil_rdata   (br_rdata),   .s_axil_rresp   (br_rresp),   .s_axil_rvalid  (br_rvalid), .s_axil_rready (br_rready)
+    .clk               (host_clk),
+    .rst_n             (host_rst_n),
+    .pcie_lnk_up       (lnk_up_sync_r[1]),
+    .s_axil_awaddr     (br_awaddr),  .s_axil_awvalid (br_awvalid), .s_axil_awready (br_awready),
+    .s_axil_wdata      (br_wdata),   .s_axil_wstrb   (br_wstrb),   .s_axil_wvalid  (br_wvalid), .s_axil_wready (br_wready),
+    .s_axil_bresp      (br_bresp),   .s_axil_bvalid  (br_bvalid),  .s_axil_bready  (br_bready),
+    .s_axil_araddr     (br_araddr),  .s_axil_arvalid (br_arvalid), .s_axil_arready (br_arready),
+    .s_axil_rdata      (br_rdata),   .s_axil_rresp   (br_rresp),   .s_axil_rvalid  (br_rvalid), .s_axil_rready (br_rready),
+    .s_axis_h2c_tdata  (h_h2c_tdata),  .s_axis_h2c_tkeep  (h_h2c_tkeep),
+    .s_axis_h2c_tlast  (h_h2c_tlast),  .s_axis_h2c_tvalid (h_h2c_tvalid), .s_axis_h2c_tready (h_h2c_tready),
+    .m_axis_c2h_tdata  (h_c2h_tdata),  .m_axis_c2h_tkeep  (h_c2h_tkeep),
+    .m_axis_c2h_tlast  (h_c2h_tlast),  .m_axis_c2h_tvalid (h_c2h_tvalid), .m_axis_c2h_tready (h_c2h_tready)
   );
 endmodule

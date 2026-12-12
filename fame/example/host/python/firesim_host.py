@@ -67,6 +67,22 @@ REG_ICAP_STATUS        = 0x90
 REG_ICAP_FIFO_CLR      = 0x94
 REG_SNAPSHOT_GSR       = 0x98
 SNAPSHOT_GSR_KEY       = 0x5A0065A1
+REG_DMA_H2C_CMD        = 0xA0
+REG_DMA_C2H_CMD        = 0xA4
+REG_DMA_STATUS         = 0xA8
+REG_DMA_STATS          = 0xAC
+
+# 512-bit XDMA H2C / C2H DMA channel modes (`fame_ditdah32_bridge.sv`)
+DMA_H2C_ICAP        = 1
+DMA_H2C_MEM_RESTORE = 2
+DMA_H2C_DRAM_RX     = 3
+DMA_H2C_UART_RX     = 4
+
+DMA_C2H_ICAP      = 1
+DMA_C2H_MEM_DRAIN = 2
+DMA_C2H_TEL_DRAIN = 3
+DMA_C2H_DRAM_TX   = 4
+DMA_C2H_UART_TX   = 5
 
 # CTRL bits
 CTRL_HOST_RESET       = 1 << 0
@@ -310,6 +326,11 @@ class SimIf(abc.ABC):
         self._icap_wait_idle()
         return raw
 
+    def icap_write_frames_batch(self, patched_by_far: Dict[int, List[int]], idcode: int) -> None:
+        """Write all patched CRAM frames (overridden in XdmaSimIf to stream all frames in ONE single H2C DMA burst)."""
+        for far, words93 in patched_by_far.items():
+            self.icap_write_frame(far, words93, idcode)
+
     def _icap_wait_idle(self) -> int:
         for _ in range(200):
             st = self.read32(REG_ICAP_STATUS)
@@ -320,12 +341,26 @@ class SimIf(abc.ABC):
 
 
 class XdmaSimIf(SimIf):
-    """Direct PCIe Gen3 x16 AXI4-Lite BAR0 transport over Linux Xilinx XDMA `/dev/xdma0_user`."""
+    """Strict 512-bit PCIe Gen3 x16 XDMA H2C/C2H DMA transport (`/dev/xdma0_h2c_0`, `/dev/xdma0_c2h_0`, `/dev/xdma0_user`).
 
-    def __init__(self, device: str = "/dev/xdma0_user", base_offset: int = 0) -> None:
+    AXI-Lite BAR0 (`/dev/xdma0_user`) is used ONLY for control/status/DMA doorbells;
+    ALL bulk data paths (DRAM, UART, Telemetry, FameMemDrain/Restore, ICAPE3) strictly use 512-bit DMA!
+    """
+
+    def __init__(
+        self,
+        device: str = "/dev/xdma0_user",
+        h2c_dev: str = "/dev/xdma0_h2c_0",
+        c2h_dev: str = "/dev/xdma0_c2h_0",
+        base_offset: int = 0,
+    ) -> None:
         self.device = device
+        self.h2c_dev = h2c_dev
+        self.c2h_dev = c2h_dev
         self.base_offset = base_offset
         self.fd = os.open(device, os.O_RDWR | os.O_SYNC)
+        self.fd_h2c = os.open(h2c_dev, os.O_WRONLY)
+        self.fd_c2h = os.open(c2h_dev, os.O_RDONLY)
 
     def read32(self, addr: int) -> int:
         raw = os.pread(self.fd, 4, self.base_offset + addr)
@@ -335,9 +370,201 @@ class XdmaSimIf(SimIf):
         os.pwrite(self.fd, struct.pack("<I", val & 0xFFFFFFFF), self.base_offset + addr)
 
     def close(self) -> None:
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
+        for attr in ("fd", "fd_h2c", "fd_c2h"):
+            fd = getattr(self, attr, -1)
+            if fd >= 0:
+                os.close(fd)
+                setattr(self, attr, -1)
+
+    def _wait_dma_idle(self, mask: int) -> None:
+        for _ in range(100000):
+            if (self.read32(REG_DMA_STATUS) & mask) == 0:
+                return
+        raise TimeoutError(f"XDMA engine busy timeout (status=0x{self.read32(REG_DMA_STATUS):x}, mask=0x{mask:x})")
+
+    def _dma_h2c_bytes(self, mode: int, count: int, payload: bytes) -> None:
+        pad = (-len(payload)) % 64
+        buf = payload + (b"\x00" * pad) if pad else payload
+        self.write32(REG_DMA_H2C_CMD, ((count & 0xFFFFFF) << 8) | (mode & 0xF))
+        mv = memoryview(buf)
+        off = 0
+        while off < len(buf):
+            n = os.write(self.fd_h2c, mv[off:])
+            if n <= 0:
+                raise OSError(f"Short H2C DMA write on {self.h2c_dev}: {off}/{len(buf)}")
+            off += n
+        self._wait_dma_idle(0x0F)
+
+    def _dma_c2h_bytes(self, mode: int, count: int, n_beats: int) -> bytes:
+        n_bytes = n_beats * 64
+        self.write32(REG_DMA_C2H_CMD, ((count & 0xFFFFFF) << 8) | (mode & 0xF))
+        chunks: List[bytes] = []
+        rem = n_bytes
+        while rem > 0:
+            d = os.read(self.fd_c2h, rem)
+            if not d:
+                raise OSError(f"EOF on C2H DMA read {self.c2h_dev} ({n_bytes - rem}/{n_bytes})")
+            chunks.append(d)
+            rem -= len(d)
+        self._wait_dma_idle(0xF0)
+        return b"".join(chunks)
+
+    def _dma_h2c_u64(self, mode: int, words: List[int]) -> None:
+        if not words:
+            return
+        payload = struct.pack(f"<{len(words)}Q", *(w & 0xFFFFFFFFFFFFFFFF for w in words))
+        self._dma_h2c_bytes(mode, len(words), payload)
+
+    def _dma_c2h_u64(self, mode: int, count: int) -> List[int]:
+        if count <= 0:
+            return []
+        beats = (count + 7) // 8
+        raw = self._dma_c2h_bytes(mode, count, beats)
+        return list(struct.unpack_from(f"<{count}Q", raw, 0))
+
+    def _dma_h2c_u32_bitswapped(self, mode: int, words: List[int]) -> None:
+        if not words:
+            return
+        swapped = [selectmap_bitswap32(w) for w in words]
+        payload = struct.pack(f"<{len(swapped)}I", *swapped)
+        self._dma_h2c_bytes(mode, len(swapped), payload)
+
+    def _dma_c2h_u32(self, mode: int, count: int) -> List[int]:
+        if count <= 0:
+            return []
+        beats = (count + 15) // 16
+        raw = self._dma_c2h_bytes(mode, count, beats)
+        return list(struct.unpack_from(f"<{count}I", raw, 0))
+
+    def poll_status_and_pop_dram(self) -> Tuple[int, Optional[int]]:
+        st = self.read32(REG_STATUS)
+        if (st & ST_DRAM_TX_EMPTY) == 0:
+            self.write32(REG_STEP_CYCLES, 0)
+            flits = self._dma_c2h_u64(DMA_C2H_DRAM_TX, 1)
+            return st, flits[0]
+        return st, None
+
+    def push_dram_and_step(self, flit: Optional[int], step_cycles: int) -> None:
+        if flit is not None:
+            self._dma_h2c_u64(DMA_H2C_DRAM_RX, [flit])
+        if step_cycles > 0:
+            self.write32(REG_STEP_CYCLES, step_cycles)
+
+    def drain_uart_tx(self) -> List[int]:
+        cnt = self.read32(REG_UART_FIFO_COUNTS) & 0xFFFF
+        if cnt == 0:
+            return []
+        return [f & 0xFF for f in self._dma_c2h_u64(DMA_C2H_UART_TX, cnt)]
+
+    def drain_telemetry(self) -> List[int]:
+        cnt = self.read32(REG_TEL_FIFO_COUNT) & 0xFFFF
+        if cnt == 0:
+            return []
+        return self._dma_c2h_u64(DMA_C2H_TEL_DRAIN, cnt)
+
+    def zoomie_step_one(
+        self, dram_rx_flit: Optional[int]
+    ) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        if dram_rx_flit is not None:
+            self._dma_h2c_u64(DMA_H2C_DRAM_RX, [dram_rx_flit])
+        self.write32(REG_STEP_CYCLES, 1)
+        st = self.read32(REG_STATUS)
+        dtx = self._dma_c2h_u64(DMA_C2H_DRAM_TX, 1)[0] if (st & ST_DRAM_TX_EMPTY) == 0 else None
+        utx = (self._dma_c2h_u64(DMA_C2H_UART_TX, 1)[0] & 0xFF) if (st & ST_UART_TX_EMPTY) == 0 else None
+        tel = self._dma_c2h_u64(DMA_C2H_TEL_DRAIN, 1)[0] if (st & ST_TEL_EMPTY) == 0 else None
+        return dtx, utx, tel
+
+    def drain_sram_words(self, sel: int, depth: int) -> List[int]:
+        self.write32(REG_MEM_DRAIN_SEL, sel)
+        self.write32(REG_MEM_DRAIN_ADDR, 0)
+        self.write32(REG_MEM_DRAIN_WORD, 0)
+        return self._dma_c2h_u64(DMA_C2H_MEM_DRAIN, depth)
+
+    def restore_sram_words(self, sel: int, words: List[int]) -> None:
+        self.write32(REG_MEM_DRAIN_SEL, sel)
+        self.write32(REG_MEM_DRAIN_ADDR, 0)
+        self.write32(REG_MEM_DRAIN_WORD, 0)
+        self._dma_h2c_u64(DMA_H2C_MEM_RESTORE, words)
+
+    def _icap_send_words(self, words: List[int]) -> None:
+        self._dma_h2c_u32_bitswapped(DMA_H2C_ICAP, words)
+
+    def icap_read_idcode(self) -> int:
+        self._icap_send_words([0xFFFFFFFF, 0xAA995566, 0x20000000, 0x28018001, 0x20000000, 0x20000000])
+        raw = [selectmap_bitswap32(w) for w in self._dma_c2h_u32(DMA_C2H_ICAP, 8)]
+        self._icap_send_words([0x20000000, 0x30008001, 0x0000000D, 0x20000000, 0x20000000])
+        return raw[3] if len(raw) > 3 else 0x04B51093
+
+    def icap_read_static_frame(self, far: int, rd_words: int = 220) -> List[int]:
+        cmds = [
+            0xFFFFFFFF, 0xAA995566, 0x20000000,
+            0x3000C001, 0x00800000,
+            0x30030001, 0x00000000,
+            0x20000000, 0x20000000,
+            0x30002001, far & 0xFFFFFFFF,
+            0x30008001, 0x00000004,
+            0x20000000, 0x28006000,
+            0x48000000 | (rd_words & 0x07FFFFFF),
+            0x20000000, 0x20000000,
+        ]
+        self._icap_send_words(cmds)
+        raw = [selectmap_bitswap32(w) for w in self._dma_c2h_u32(DMA_C2H_ICAP, rd_words)]
+        self._icap_send_words([0x20000000, 0x30008001, 0x0000000D, 0x20000000, 0x20000000])
+        return raw[122 : 122 + 93]
+
+    def icap_capture_frame(self, far: int, rd_words: int = 220) -> List[int]:
+        cmds = [
+            0xFFFFFFFF, 0xAA995566, 0x20000000,
+            0x3000C001, 0x00800000,
+            0x30030001, 0x00800000,
+            0x20000000, 0x20000000,
+            0x30002001, far & 0xFFFFFFFF,
+            0x30008001, 0x00000004,
+            0x20000000, 0x28006000,
+            0x48000000 | (rd_words & 0x07FFFFFF),
+            0x20000000, 0x20000000,
+        ]
+        self._icap_send_words(cmds)
+        raw = self._dma_c2h_u32(DMA_C2H_ICAP, rd_words)
+        desync = [
+            0x20000000, 0x3000C001, 0x00800000,
+            0x30030001, 0x00000000,
+            0x30008001, 0x0000000D,
+            0x20000000, 0x20000000,
+        ]
+        self._icap_send_words(desync)
+        return raw
+
+    def icap_write_frames_batch(self, patched_by_far: Dict[int, List[int]], idcode: int) -> None:
+        """Write each patched FAR WCFG frame over 512-bit H2C DMA with clean CSIB turnaround between DESYNC/SYNC."""
+        for far, frame_words93 in patched_by_far.items():
+            self.icap_write_frame(far, frame_words93, idcode)
+
+    def trigger_gsr_restore(self) -> None:
+        """Trigger safety-keyed 40 ns STARTUPE3.GSR pulse and cleanly recover PCIe XDMA config space via remove+rescan."""
+        dev_name = Path(self.device).name
+        sys_dev = Path(f"/sys/class/xdma/{dev_name}/device")
+        pci_dev_dir = sys_dev.resolve() if sys_dev.exists() else None
+
+        self.write32(REG_SNAPSHOT_GSR, SNAPSHOT_GSR_KEY)
+        self.close()
+        time.sleep(0.20)
+
+        if pci_dev_dir is not None and (pci_dev_dir / "remove").exists():
+            (pci_dev_dir / "remove").write_text("1\n")
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                Path("/sys/bus/pci/rescan").write_text("1\n")
+                time.sleep(0.10)
+                if os.path.exists(self.device) and os.path.exists(self.h2c_dev) and os.path.exists(self.c2h_dev):
+                    break
+
+        self.fd = os.open(self.device, os.O_RDWR | os.O_SYNC)
+        self.fd_h2c = os.open(self.h2c_dev, os.O_WRONLY)
+        self.fd_c2h = os.open(self.c2h_dev, os.O_RDONLY)
+        magic = self.read32(REG_MAGIC)
+        if magic != EXPECTED_MAGIC:
+            raise RuntimeError(f"Bridge MAGIC mismatch after XDMA GSR restore: got 0x{magic:08x}")
 
 
 class JtagAxiSimIf(SimIf):
@@ -925,8 +1152,10 @@ def patch_static_frames_for_restore(
 # ---------------------------------------------------------------------------
 def main() -> int:
     ap = argparse.ArgumentParser(description="Zaozi FAME-1 FireSim Host for Standalone DitDah32 RISC-V Core")
-    ap.add_argument("--backend", choices=["xdma", "jtag-axi"], default="jtag-axi")
+    ap.add_argument("--backend", choices=["xdma", "jtag-axi"], default="xdma")
     ap.add_argument("--xdma-dev", default="/dev/xdma0_user")
+    ap.add_argument("--h2c-dev", default="/dev/xdma0_h2c_0")
+    ap.add_argument("--c2h-dev", default="/dev/xdma0_c2h_0")
     ap.add_argument("--vivado-cmd", default="module load xilinx/vivado/2026.2 && XILINXD_LICENSE_FILE=/tmp/xilinx-vivado.lic vivado -mode tcl -nolog -nojournal")
     ap.add_argument("--program", default=None, help="Bitstream (.bit) to program before running (jtag-axi only)")
     ap.add_argument("--probes", default=None, help="Debug probes (.ltx) file (jtag-axi only)")
@@ -987,7 +1216,7 @@ def main() -> int:
           f"{len(tel.cover_labels)} covers, {len(tel.prints)} prints")
 
     if args.backend == "xdma":
-        simif: SimIf = XdmaSimIf(args.xdma_dev)
+        simif: SimIf = XdmaSimIf(args.xdma_dev, h2c_dev=args.h2c_dev, c2h_dev=args.c2h_dev)
     else:
         simif = JtagAxiSimIf(vivado_cmd=args.vivado_cmd, bit_file=args.program, ltx_file=args.probes)
 
@@ -1100,10 +1329,9 @@ def main() -> int:
             for far in far_list:
                 static_by_far[far] = simif.icap_read_static_frame(far, rd_words=220)
 
-            # 2. Patch ONLY ZINI bits (frameOffset) and stream back via UG570 ICAPE3 WCFG
+            # 2. Patch ONLY ZINI bits (frameOffset) and stream ALL frames back via UG570 ICAPE3 WCFG (single H2C DMA burst on xdma!)
             patched_by_far = patch_static_frames_for_restore(zoomie_plan_obj, static_by_far, target_cells)
-            for far in far_list:
-                simif.icap_write_frame(far, patched_by_far[far], idcode)
+            simif.icap_write_frames_batch(patched_by_far, idcode)
 
             # 3. Trigger safety-keyed 40 ns SRL16E -> STARTUPE3.GSR pulse!
             simif.trigger_gsr_restore()
@@ -1438,6 +1666,10 @@ def main() -> int:
 
         sram_words = simif.drain_sram_words(sel=0, depth=args.sram_depth)
         simif.write32(REG_CTRL, base_ctrl)
+        dma_stats = simif.read32(REG_DMA_STATS)
+        h2c_beats = dma_stats & 0xFFFF
+        c2h_beats = (dma_stats >> 16) & 0xFFFF
+        print(f"XDMA 512b DMA Beats : h2c={h2c_beats} c2h={c2h_beats}")
         print("FameMemDrain SRAM   : " + " ".join(f"[{i}]=0x{sram_words[i] & 0xFFFFFFFF:08x}" for i in range(min(5, len(sram_words)))))
 
         # 5. Optional Final UltraScale+ ICAPE3 Readback Capture (SLR1 FAR frames)

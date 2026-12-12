@@ -35,6 +35,14 @@ if {$ip_reuse ne "" && [file exists "$ip_reuse/fame_vu13p.srcs/sources_1/ip/xdma
     CONFIG.ACLK_ASYNC {1} \
   ] [get_ips axi_clock_converter_0]
 
+  create_ip -name axis_clock_converter -vendor xilinx.com -library ip -module_name axis_clock_converter_0
+  set_property -dict [list \
+    CONFIG.TDATA_NUM_BYTES {64} \
+    CONFIG.IS_ACLK_ASYNC {1} \
+    CONFIG.HAS_TLAST {1} \
+    CONFIG.HAS_TKEEP {1} \
+  ] [get_ips axis_clock_converter_0]
+
   create_ip -name jtag_axi -vendor xilinx.com -library ip -version 1.2 -module_name jtag_axi_0
   set_property -dict [list \
     CONFIG.PROTOCOL {2} \

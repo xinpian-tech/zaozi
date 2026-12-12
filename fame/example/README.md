@@ -69,8 +69,18 @@ This example migrates the standalone RV32E/C/I RISC-V core (**`DitDah32`**), `Ua
      /tmp/ditdah32/fpga/ditdah32_plan.json
    ```
 
-4. **Boot `DitDah32` on Real VU13P Silicon (`firesim_host.py`)**:
-   - Over JTAG-AXI (with programming):
+4. **Boot `DitDah32` on Real VU13P Silicon (`firesim_host.py`, Strict 512-bit PCIe XDMA DMA by default)**:
+   - Over PCIe Gen3 x16/x8 XDMA 512-bit H2C/C2H DMA (`/dev/xdma0_h2c_0`, `/dev/xdma0_c2h_0`, `/dev/xdma0_user` control/doorbell only):
+     ```bash
+     python3 fame/example/host/python/firesim_host.py \
+       --backend xdma \
+       --xdma-dev /dev/xdma0_user --h2c-dev /dev/xdma0_h2c_0 --c2h-dev /dev/xdma0_c2h_0 \
+       --image /tmp/ditdah32/hello.bin \
+       --om /tmp/ditdah32/fpga/fame_om.json \
+       --plan /tmp/ditdah32/fpga/zoomie_plan.json \
+       --snapshot-out /tmp/ditdah32/fpga/hw_snapshot.json
+     ```
+   - Optional debug fallback over JTAG-AXI (with bitstream programming):
      ```bash
      python3 fame/example/host/python/firesim_host.py \
        --backend jtag-axi \
@@ -78,16 +88,7 @@ This example migrates the standalone RV32E/C/I RISC-V core (**`DitDah32`**), `Ua
        --probes /tmp/ditdah32/fpga/fame_ditdah32.ltx \
        --image /tmp/ditdah32/hello.bin \
        --om /tmp/ditdah32/fpga/fame_om.json \
-       --plan /tmp/ditdah32/fpga/ditdah32_plan.json \
-       --snapshot-out /tmp/ditdah32/fpga/hw_snapshot.json
-     ```
-   - Over PCIe Gen3 x16 XDMA BAR0:
-     ```bash
-     python3 fame/example/host/python/firesim_host.py \
-       --backend xdma --xdma-dev /dev/xdma0_user \
-       --image /tmp/ditdah32/hello.bin \
-       --om /tmp/ditdah32/fpga/fame_om.json \
-       --plan /tmp/ditdah32/fpga/ditdah32_plan.json \
+       --plan /tmp/ditdah32/fpga/zoomie_plan.json \
        --snapshot-out /tmp/ditdah32/fpga/hw_snapshot.json
      ```
 

@@ -310,23 +310,36 @@ object IcapFramePatcher:
         case _                                   => ()
 
     val freeFpgaIdxs = fpgaTs.states.indices.filterNot(determinedFpgaIdx.contains).toVector
-    if freeFpgaIdxs.isEmpty || lookaheadInputs.isEmpty then return (mapped.toMap, true)
+    if freeFpgaIdxs.isEmpty then return (mapped.toMap, true)
+
+    val effLookahead =
+      if lookaheadInputs.nonEmpty then lookaheadInputs
+      else Vector.fill(math.min(maxK, 4))(new Array[Boolean](rtlMap.sharedInputs.size))
 
     // Forward-simulate pre-opt RTL for k cycles to collect ground-truth outputs & mapped next-states
-    val k       = math.min(maxK, lookaheadInputs.size)
+    val k       = math.min(maxK, effLookahead.size)
     val rtlSim  = new BitSimEvaluator(rtlTs)
     val rOutSeq = Array.ofDim[Array[Boolean]](k)
+    val rStSeq  = Array.ofDim[Array[Boolean]](k + 1)
     var rCur    = rtlBits.clone()
+    rStSeq(0) = rCur
     for t <- 0 until k do
       val rIn           = new Array[Boolean](rtlTs.inputs.size)
       for sIdx <- rtlMap.sharedInputs.indices do
         val (ri, _, _) = rtlMap.sharedInputs(sIdx)
-        if sIdx < lookaheadInputs(t).length then rIn(ri) = lookaheadInputs(t)(sIdx)
+        if sIdx < effLookahead(t).length then rIn(ri) = effLookahead(t)(sIdx)
       val (rNext, rOut) = rtlSim.stepSingle(rIn, rCur)
       rOutSeq(t) = rOut
       rCur = rNext
+      rStSeq(t + 1) = rCur
 
-    // Solve ONLY the unmapped physical FPGA FFs via localized Z3 k-cycle BMC matching RTL outputs
+    // Collect primary 1-to-1 mapped (rtlIdx -> (fpgaIdx, inverted)) to constrain next-states alongside outputs
+    val mappedNextPairs = rtlMap.mappings.zipWithIndex.collect {
+      case (RtlBitMapping.Direct(fi, _, reps), ri) if reps.isEmpty && ri < rtlTs.states.size   => (ri, fi, false)
+      case (RtlBitMapping.Inverted(fi, _, reps), ri) if reps.isEmpty && ri < rtlTs.states.size => (ri, fi, true)
+    }
+
+    // Solve ONLY the unmapped physical FPGA FFs via localized Z3 k-cycle BMC matching RTL outputs & mapped next-states
     val freeSet        = freeFpgaIdxs.toSet
     val fpgaInToShared = rtlMap.sharedInputs.zipWithIndex.map { case ((_, fi, _), sIdx) => fi -> sIdx }.toMap
     val sb             = new StringBuilder
@@ -336,7 +349,7 @@ object IcapFramePatcher:
     for t <- 0 until k do
       val roots = mutable.ArrayBuffer.empty[Int]
       for (_, fOutIdx, _) <- rtlMap.sharedOutputs do roots += fpgaTs.outputs(fOutIdx)._2
-      if t + 1 < k then for fi <- fpgaTs.states.indices do roots += fpgaTs.nextStates(fi)
+      for fi <- fpgaTs.states.indices do roots += fpgaTs.nextStates(fi)
 
       ZoomieRtlAligner.emitDagSmt(
         sb = sb,
@@ -345,8 +358,8 @@ object IcapFramePatcher:
         prefix = s"fn_t$t",
         inputExpr = fi =>
           fpgaInToShared.get(fi) match
-            case Some(sIdx) if sIdx < lookaheadInputs(t).length => if lookaheadInputs(t)(sIdx) then "true" else "false"
-            case _                                              => "false",
+            case Some(sIdx) if sIdx < effLookahead(t).length => if effLookahead(t)(sIdx) then "true" else "false"
+            case _                                           => "false",
         stateExpr = fi =>
           if t == 0 then
             if freeSet.contains(fi) then s"f_t0_$fi"
@@ -358,6 +371,10 @@ object IcapFramePatcher:
       for (rOutIdx, fOutIdx, _) <- rtlMap.sharedOutputs do
         val gold = if rOutSeq(t)(rOutIdx) then "true" else "false"
         sb.append(s"(assert (= fn_t${t}_${fpgaTs.outputs(fOutIdx)._2} $gold))\n")
+
+      for (ri, fi, inv) <- mappedNextPairs do
+        val gold = if (rStSeq(t + 1)(ri) ^ inv) then "true" else "false"
+        sb.append(s"(assert (= fn_t${t}_${fpgaTs.nextStates(fi)} $gold))\n")
 
       if t + 1 < k then
         for fi <- fpgaTs.states.indices do
