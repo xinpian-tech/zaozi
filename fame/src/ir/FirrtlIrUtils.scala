@@ -17,6 +17,7 @@ import org.llvm.circt.scalalib.dialect.firrtl.operation.{
   AddPrimApi,
   AndPrimApi,
   AsUIntPrimApi,
+  BitCastApi,
   BitsPrimApi,
   CatPrimApi,
   ConnectApi,
@@ -29,8 +30,6 @@ import org.llvm.circt.scalalib.dialect.firrtl.operation.{
   LTPrimApi,
   ModuleApi,
   MuxPrimApi,
-  NEQPrimApi,
-  NodeApi,
   NotPrimApi,
   OptionApi,
   OptionCaseApi,
@@ -43,8 +42,10 @@ import org.llvm.circt.scalalib.dialect.firrtl.operation.{
   RegResetApi,
   RegResetPolarity,
   RegResetType,
+  SubPrimApi,
+  SubfieldApi,
+  TailPrimApi,
   WireApi,
-  XorPrimApi,
   given
 }
 import org.llvm.mlir.CAPI.{mlirIntegerTypeIsSigned, mlirIntegerTypeIsUnsigned}
@@ -460,16 +461,6 @@ object FirrtlIrUtils:
     instOp.destroy()
     newInst
 
-  /** Rebuilds a `firrtl.instance` targeting a different module name (e.g. `AbstractClockGate` -> `BUFGCE`). */
-  def retargetInstanceModule(
-    instOp:        Operation,
-    newModuleName: String
-  )(
-    using Arena,
-    Context
-  ): Unit =
-    instOp.setInherentAttributeByName("moduleName", newModuleName.flatSymbolRefAttrGet)
-
   /** Declares a `firrtl.extmodule` in `circuit` if no module with `symName` already exists. */
   def ensureExtModule(
     circuit:    Operation,
@@ -535,19 +526,6 @@ object FirrtlIrUtils:
   ): Value =
     val w = summon[WireApi].op(name, loc, FirrtlNameKind.Interesting, tpe)
     insertOp(block, w.operation, before).getResult(0)
-
-  def emitNode(
-    block:  Block,
-    name:   String,
-    input:  Value,
-    loc:    Location,
-    before: Option[Operation] = None
-  )(
-    using Arena,
-    Context
-  ): Value =
-    val n = summon[NodeApi].op(name, loc, FirrtlNameKind.Interesting, input)
-    insertOp(block, n.operation, before).getResult(0)
 
   def emitReg(
     block:  Block,
@@ -640,18 +618,6 @@ object FirrtlIrUtils:
   ): Value =
     insertOp(block, summon[OrPrimApi].op(a, b, loc).operation, before).getResult(0)
 
-  def emitXor(
-    block:  Block,
-    a:      Value,
-    b:      Value,
-    loc:    Location,
-    before: Option[Operation] = None
-  )(
-    using Arena,
-    Context
-  ): Value =
-    insertOp(block, summon[XorPrimApi].op(a, b, loc).operation, before).getResult(0)
-
   def emitMux(
     block:  Block,
     sel:    Value,
@@ -688,18 +654,6 @@ object FirrtlIrUtils:
     Context
   ): Value =
     insertOp(block, summon[EQPrimApi].op(a, b, loc).operation, before).getResult(0)
-
-  def emitNeq(
-    block:  Block,
-    a:      Value,
-    b:      Value,
-    loc:    Location,
-    before: Option[Operation] = None
-  )(
-    using Arena,
-    Context
-  ): Value =
-    insertOp(block, summon[NEQPrimApi].op(a, b, loc).operation, before).getResult(0)
 
   def emitGeq(
     block:  Block,
@@ -760,6 +714,89 @@ object FirrtlIrUtils:
     Context
   ): Value =
     insertOp(block, summon[AsUIntPrimApi].op(x, loc).operation, before).getResult(0)
+
+  def emitSub(
+    block:  Block,
+    lhs:    Value,
+    rhs:    Value,
+    loc:    Location,
+    before: Option[Operation] = None
+  )(
+    using Arena,
+    Context
+  ): Value =
+    insertOp(block, summon[SubPrimApi].op(lhs, rhs, loc).operation, before).getResult(0)
+
+  def emitTail(
+    block:  Block,
+    x:      Value,
+    amount: Int,
+    loc:    Location,
+    before: Option[Operation] = None
+  )(
+    using Arena,
+    Context
+  ): Value =
+    insertOp(block, summon[TailPrimApi].op(x, BigInt(amount), loc).operation, before).getResult(0)
+
+  def emitBitCast(
+    block:      Block,
+    x:          Value,
+    targetType: Type,
+    loc:        Location,
+    before:     Option[Operation] = None
+  )(
+    using Arena,
+    Context
+  ): Value =
+    insertOp(block, summon[BitCastApi].op(x, targetType, loc).operation, before).getResult(0)
+
+  /** Safe bundle field lookup returning `None` instead of triggering CIRCT's C++ `assert(fieldIndex.has_value())`. */
+  def bundleFieldIndexOpt(
+    tpe:       Type,
+    fieldName: String
+  )(
+    using Arena
+  ): Option[Int] =
+    if !tpe.isBundle then None
+    else
+      val n = tpe.getBundleNumFields.toInt
+      var i = 0
+      while i < n do
+        if tpe.getBundleFieldByIndex(i).getName == fieldName then return Some(i)
+        i += 1
+      None
+
+  def emitSubfield(
+    block:     Block,
+    bundleVal: Value,
+    fieldName: String,
+    loc:       Location,
+    before:    Option[Operation] = None
+  )(
+    using Arena,
+    Context
+  ): Value =
+    val idx = bundleFieldIndexOpt(bundleVal.getType, fieldName).getOrElse(
+      throw new IllegalArgumentException(s"Bundle field '$fieldName' not found")
+    )
+    insertOp(block, summon[SubfieldApi].op(bundleVal, BigInt(idx), loc).operation, before).getResult(0)
+
+  /** Stable native `mlir::Value` pointer identity (safe across Panama FFM struct copies). */
+  def valueKey(v: Value): Long =
+    v.segment.get(java.lang.foreign.ValueLayout.ADDRESS, 0).address()
+
+  /** Appends `{class = "firrtl.transforms.DontTouchAnnotation"}` onto `op`'s `annotations` inherent attribute. */
+  def addDontTouchAnnotation(
+    op: Operation
+  )(
+    using Arena,
+    Context
+  ): Unit =
+    val existing = readArrayElements(op.getInherentAttributeByName("annotations"))
+    val dtDict   = Map("class" -> "firrtl.transforms.DontTouchAnnotation".stringAttrGet).directoryAttrGet
+    val already  = existing.exists(e => org.llvm.mlir.CAPI.mlirAttributeEqual(e.segment, dtDict.segment))
+    if !already then op.setInherentAttributeByName("annotations", (existing :+ dtDict).arrayAttrGet)
 
   /** Concatenates `vals` in MSB-first order (vals.head is MSB, vals.last is LSB). */
   def emitCatAll(
@@ -1001,31 +1038,6 @@ object FirrtlIrUtils:
     )
     insertOp(block, inst.operation, before)
     inst.operation
-
-  /** Finds a value inside `modOp` matching `signalName` (checking ports first, then named `node`/`wire`/`reg`). */
-  def findSignalValue(
-    modOp:      Operation,
-    signalName: String
-  )(
-    using Arena,
-    Context
-  ): Option[Value] =
-    val ports = readPorts(modOp)
-    val body  = moduleBody(modOp)
-    ports.find(_.name == signalName) match
-      case Some(p) => Some(body.getArgument(p.index.toLong))
-      case None    =>
-        FirrtlIrUtils
-          .walkPreOrder(modOp)
-          .iterator
-          .flatMap { op =>
-            if op.getNumResults >= 1 then
-              val na = op.getInherentAttributeByName("name")
-              if !na.isNull && na.isString && na.stringAttrGetValue == signalName then Some(op.getResult(0))
-              else None
-            else None
-          }
-          .nextOption()
 end FirrtlIrUtils
 
 /** Lightweight module-hierarchy graph for `firrtl.circuit` supporting bottom-up postorder traversal and root-clock

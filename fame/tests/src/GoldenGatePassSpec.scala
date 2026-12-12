@@ -9,6 +9,7 @@ import me.jiuyang.zaozi.fame.bridge.*
 import me.jiuyang.zaozi.fame.ir.*
 import me.jiuyang.zaozi.fame.om.*
 import me.jiuyang.zaozi.fame.passes.*
+import me.jiuyang.zaozi.fame.snapshot.*
 import me.jiuyang.zaozi.ltltpe.*
 import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
@@ -20,13 +21,14 @@ import org.llvm.circt.scalalib.capi.dialect.ltl.given_DialectApi as ltlDialectAp
 import org.llvm.circt.scalalib.capi.dialect.om.given_DialectApi as omDialectApi
 import org.llvm.circt.scalalib.capi.dialect.sv.given_DialectApi as svDialectApi
 import org.llvm.circt.scalalib.capi.dialect.verif.given_DialectApi as verifDialectApi
-import org.llvm.circt.scalalib.dialect.firrtl.operation.{AssertApi, CircuitApi, PrintfApi, StopApi, given}
+import org.llvm.circt.scalalib.dialect.firrtl.operation.{CircuitApi, given}
 import org.llvm.mlir.scalalib.capi.ir.{
   Block,
   Context,
   ContextApi,
   Module as MlirModule,
   ModuleApi as MlirModuleApi,
+  NamedAttributeApi,
   Operation,
   OperationApi,
   given
@@ -47,9 +49,18 @@ private object TestFirrtlOps:
     Context,
     Block
   ): Operation =
-    val op = summon[PrintfApi].op(clock.refer, cond.refer, format, args.map(_.refer), name, FirrtlIrUtils.unknownLoc)
-    op.operation.appendToBlock()
-    op.operation
+    val na = summon[NamedAttributeApi]
+    val op = summon[OperationApi].operationCreate(
+      name = "firrtl.printf",
+      location = FirrtlIrUtils.unknownLoc,
+      namedAttributes = Seq(
+        na.namedAttributeGet("formatString".identifierGet, format.stringAttrGet),
+        na.namedAttributeGet("name".identifierGet, name.stringAttrGet)
+      ),
+      operands = Seq(clock.refer, cond.refer) ++ args.map(_.refer)
+    )
+    op.appendToBlock()
+    op
 
   def emitStop[CLK <: Referable[Clock], COND <: Referable[Bool]](
     clock:    CLK,
@@ -61,9 +72,18 @@ private object TestFirrtlOps:
     Context,
     Block
   ): Operation =
-    val op = summon[StopApi].op(clock.refer, cond.refer, exitCode, name, FirrtlIrUtils.unknownLoc)
-    op.operation.appendToBlock()
-    op.operation
+    val na = summon[NamedAttributeApi]
+    val op = summon[OperationApi].operationCreate(
+      name = "firrtl.stop",
+      location = FirrtlIrUtils.unknownLoc,
+      namedAttributes = Seq(
+        na.namedAttributeGet("exitCode".identifierGet, exitCode.toLong.integerAttrGet(32.integerTypeGet)),
+        na.namedAttributeGet("name".identifierGet, name.stringAttrGet)
+      ),
+      operands = Seq(clock.refer, cond.refer)
+    )
+    op.appendToBlock()
+    op
 
   def emitAssert[CLK <: Referable[Clock], PRED <: Referable[Bool], EN <: Referable[Bool]](
     clock:     CLK,
@@ -77,19 +97,20 @@ private object TestFirrtlOps:
     Context,
     Block
   ): Operation =
-    val op = summon[AssertApi].op(
-      clock.refer,
-      predicate.refer,
-      enable.refer,
-      message,
-      name,
-      args.map(_.refer),
-      false,
-      0,
-      FirrtlIrUtils.unknownLoc
+    val na = summon[NamedAttributeApi]
+    val op = summon[OperationApi].operationCreate(
+      name = "firrtl.assert",
+      location = FirrtlIrUtils.unknownLoc,
+      namedAttributes = Seq(
+        na.namedAttributeGet("eventControl".identifierGet, 0L.integerAttrGet(32.integerTypeGet)),
+        na.namedAttributeGet("isConcurrent".identifierGet, false.boolAttrGet),
+        na.namedAttributeGet("message".identifierGet, message.stringAttrGet),
+        na.namedAttributeGet("name".identifierGet, name.stringAttrGet)
+      ),
+      operands = Seq(clock.refer, predicate.refer, enable.refer) ++ args.map(_.refer)
     )
-    op.operation.appendToBlock()
-    op.operation
+    op.appendToBlock()
+    op
 end TestFirrtlOps
 
 case class FameTestParam(width: Int = 8) extends Parameter
@@ -591,4 +612,242 @@ object GoldenGatePassSpec extends TestSuite:
         assert(res.om.prints.exists(_.formatString == "flit=%x\n"))
         assert(res.om.channels.exists(c => c.kind == "TokenFlitChannel"))
         assert(res.om.channels.exists(c => c.kind == "TelemetryChannel"))
+
+    test("7. StateSnapshotPass: toggleable FF/LUTRAM ICAPE3 + unified firrtl.mem Freeze-Mode Drain (multi-instance)"):
+      val multiInstMemMlir =
+        """module {
+          |  firrtl.circuit "SnapTop" {
+          |    firrtl.module @CoreWithMem(
+          |      in %clock: !firrtl.clock,
+          |      in %reset: !firrtl.uint<1>,
+          |      in %wen: !firrtl.uint<1>,
+          |      in %addr: !firrtl.uint<3>,
+          |      in %wdata: !firrtl.uint<128>,
+          |      out %rdata: !firrtl.uint<128>,
+          |      out %cnt: !firrtl.uint<16>
+          |    ) attributes {convention = #firrtl<convention scalarized>} {
+          |      %c0 = firrtl.constant 0 : !firrtl.uint<16>
+          |      %c1 = firrtl.constant 1 : !firrtl.uint<16>
+          |      %r = firrtl.regreset %clock, %reset, %c0 {name = "cycle_cnt"} : !firrtl.clock, !firrtl.uint<1>, !firrtl.uint<16>, !firrtl.uint<16>
+          |      %add = firrtl.add %r, %c1 : (!firrtl.uint<16>, !firrtl.uint<16>) -> !firrtl.uint<17>
+          |      %nxt = firrtl.tail %add, 1 : (!firrtl.uint<17>) -> !firrtl.uint<16>
+          |      firrtl.matchingconnect %r, %nxt : !firrtl.uint<16>
+          |      firrtl.matchingconnect %cnt, %r : !firrtl.uint<16>
+          |
+          |      %rp, %wp = firrtl.mem Undefined {
+          |        depth = 8 : i64,
+          |        name = "sram",
+          |        portNames = ["r", "w"],
+          |        readLatency = 1 : i32,
+          |        writeLatency = 1 : i32
+          |      } : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<128>>,
+          |          !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<128>, mask: uint<1>>
+          |      %r_clk = firrtl.subfield %rp[clk] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<128>>
+          |      %r_en = firrtl.subfield %rp[en] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<128>>
+          |      %r_addr = firrtl.subfield %rp[addr] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<128>>
+          |      %r_data = firrtl.subfield %rp[data] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<128>>
+          |      %c1_1 = firrtl.constant 1 : !firrtl.uint<1>
+          |      firrtl.matchingconnect %r_clk, %clock : !firrtl.clock
+          |      firrtl.matchingconnect %r_en, %c1_1 : !firrtl.uint<1>
+          |      firrtl.matchingconnect %r_addr, %addr : !firrtl.uint<3>
+          |      firrtl.matchingconnect %rdata, %r_data : !firrtl.uint<128>
+          |
+          |      %w_clk = firrtl.subfield %wp[clk] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<128>, mask: uint<1>>
+          |      %w_en = firrtl.subfield %wp[en] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<128>, mask: uint<1>>
+          |      %w_addr = firrtl.subfield %wp[addr] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<128>, mask: uint<1>>
+          |      %w_data = firrtl.subfield %wp[data] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<128>, mask: uint<1>>
+          |      %w_mask = firrtl.subfield %wp[mask] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<128>, mask: uint<1>>
+          |      firrtl.matchingconnect %w_clk, %clock : !firrtl.clock
+          |      firrtl.matchingconnect %w_en, %wen : !firrtl.uint<1>
+          |      firrtl.matchingconnect %w_addr, %addr : !firrtl.uint<3>
+          |      firrtl.matchingconnect %w_data, %wdata : !firrtl.uint<128>
+          |      firrtl.matchingconnect %w_mask, %wen : !firrtl.uint<1>
+          |    }
+          |    firrtl.module @SnapTop(
+          |      in %clock: !firrtl.clock,
+          |      in %reset: !firrtl.uint<1>,
+          |      in %wen: !firrtl.uint<1>,
+          |      in %addr: !firrtl.uint<3>,
+          |      in %wdata: !firrtl.uint<128>,
+          |      out %rdata: !firrtl.uint<128>,
+          |      out %cnt: !firrtl.uint<16>
+          |    ) attributes {convention = #firrtl<convention scalarized>} {
+          |      %c0_clk, %c0_rst, %c0_wen, %c0_addr, %c0_wd, %c0_rd, %c0_cnt = firrtl.instance c0 interesting_name @CoreWithMem(
+          |        in clock: !firrtl.clock, in reset: !firrtl.uint<1>, in wen: !firrtl.uint<1>, in addr: !firrtl.uint<3>, in wdata: !firrtl.uint<128>, out rdata: !firrtl.uint<128>, out cnt: !firrtl.uint<16>
+          |      )
+          |      %c1_clk, %c1_rst, %c1_wen, %c1_addr, %c1_wd, %c1_rd, %c1_cnt = firrtl.instance c1 interesting_name @CoreWithMem(
+          |        in clock: !firrtl.clock, in reset: !firrtl.uint<1>, in wen: !firrtl.uint<1>, in addr: !firrtl.uint<3>, in wdata: !firrtl.uint<128>, out rdata: !firrtl.uint<128>, out cnt: !firrtl.uint<16>
+          |      )
+          |      firrtl.matchingconnect %c0_clk, %clock : !firrtl.clock
+          |      firrtl.matchingconnect %c0_rst, %reset : !firrtl.uint<1>
+          |      firrtl.matchingconnect %c0_wen, %wen : !firrtl.uint<1>
+          |      firrtl.matchingconnect %c0_addr, %addr : !firrtl.uint<3>
+          |      firrtl.matchingconnect %c0_wd, %wdata : !firrtl.uint<128>
+          |      firrtl.matchingconnect %c1_clk, %clock : !firrtl.clock
+          |      firrtl.matchingconnect %c1_rst, %reset : !firrtl.uint<1>
+          |      firrtl.matchingconnect %c1_wen, %wen : !firrtl.uint<1>
+          |      firrtl.matchingconnect %c1_addr, %addr : !firrtl.uint<3>
+          |      firrtl.matchingconnect %c1_wd, %wdata : !firrtl.uint<128>
+          |      %xor_rd = firrtl.xor %c0_rd, %c1_rd : (!firrtl.uint<128>, !firrtl.uint<128>) -> !firrtl.uint<128>
+          |      %xor_cnt = firrtl.xor %c0_cnt, %c1_cnt : (!firrtl.uint<16>, !firrtl.uint<16>) -> !firrtl.uint<16>
+          |      firrtl.matchingconnect %rdata, %xor_rd : !firrtl.uint<128>
+          |      firrtl.matchingconnect %cnt, %xor_cnt : !firrtl.uint<16>
+          |    }
+          |  }
+          |}
+          |""".stripMargin
+
+      // 7a. Disabled by default (`enableStateSnapshot = false`): zero snapshot ports/ICAPE3/OM overhead
+      withContext:
+        val mod = summon[MlirModuleApi].moduleCreateParse(multiInstMemMlir)
+        val res = GoldenGatePipeline.compileToVerilog(
+          mod,
+          GoldenGateConfig(platform = TargetPlatform.XilinxFpga, enableStateSnapshot = false)
+        )
+        assert(!res.verilog.contains("ICAPE3"))
+        assert(!res.verilog.contains("AbstractIcapStub"))
+        assert(!res.verilog.contains("fame_mem_drain"))
+        assert(res.om.stateElements.isEmpty)
+        assert(res.om.memDrains.isEmpty)
+
+      // 7b. Enabled on XilinxFpga: ICAPE3 + Freeze-Mode MemDrain BUFGCE + multi-instance OM + Readback XDC
+      val fpgaOm = withContext:
+        val mod = summon[MlirModuleApi].moduleCreateParse(multiInstMemMlir)
+        val res = GoldenGatePipeline.compileToVerilog(
+          mod,
+          GoldenGateConfig(
+            platform = TargetPlatform.XilinxFpga,
+            enableStateSnapshot = true,
+            preserveStateDontTouch = true,
+            enableMemFreezeDrain = true,
+            enableIcapBridge = true,
+            memDrainChunkBits = 64
+          )
+        )
+        assert(res.verilog.contains("BUFGCE"))
+        assert(res.verilog.contains("ICAPE3"))
+        assert(!res.verilog.contains("AbstractIcapStub"))
+        assert(res.verilog.contains("fame_mem_drain_en"))
+        assert(res.verilog.contains("fame_mem_drain_data"))
+        assert(res.xdc.contains("BIT_READBACK TRUE"))
+        assert(res.xdc.contains("BITSTREAM.READBACK.ICAP_SELECT TOP"))
+        // Real omlib-evaluated OM tracks BOTH c0 and c1 instances cleanly without duplicating CoreWithMem!
+        assert(res.om.stateElements.size == 2)
+        assert(res.om.stateElements.map(_.instancePath).toSet == Set("SnapTop.c0", "SnapTop.c1"))
+        assert(res.om.stateElements.forall(s => s.signalName == "cycle_cnt" && s.width == 16 && s.dontTouch))
+        assert(res.om.memDrains.size == 2)
+        assert(res.om.memDrains.map(_.instancePath).toSet == Set("SnapTop.c0", "SnapTop.c1"))
+        assert(
+          res.om.memDrains.forall(m => m.memName == "sram" && m.depth == 8 && m.width == 128 && m.wordsPerEntry == 2)
+        )
+        assert(res.om.channels.exists(_.kind == "MemDrainChannel"))
+        assert(res.om.channels.exists(_.kind == "IcapReadbackChannel"))
+        res.om
+
+      // 7c. Independently toggleable: Simulation platform + ICAP enabled + MemFreezeDrain disabled
+      withContext:
+        val mod = summon[MlirModuleApi].moduleCreateParse(multiInstMemMlir)
+        val res = GoldenGatePipeline.compileToVerilog(
+          mod,
+          GoldenGateConfig(
+            platform = TargetPlatform.Simulation,
+            enableStateSnapshot = true,
+            enableMemFreezeDrain = false,
+            enableIcapBridge = true
+          )
+        )
+        assert(res.verilog.contains("AbstractClockGate"))
+        assert(res.verilog.contains("AbstractIcapStub"))
+        assert(!res.verilog.contains("ICAPE3"))
+        assert(!res.verilog.contains("fame_mem_drain"))
+        assert(res.om.stateElements.size == 2)
+        assert(res.om.memDrains.isEmpty)
+
+      // 8. End-to-End .ll reconciliation + UltraScale+ 93-word ICAPE3 decode + Simulator-Agnostic Replay Bundle!
+      val llBuilder = new StringBuilder
+      llBuilder.append("; Vivado Logic Allocation test fixture (UltraScale+ multi-SLR)\n")
+      for bit <- 0 until 16 do
+        val invTag = if bit == 0 then " Invert=1" else ""
+        llBuilder.append(
+          f"Bit ${1000 + bit} 0x00010002 ${32 + bit} SLR=0 Block=SLICE_X10Y20 Latch=AQ Net=target/c0/cycle_cnt_reg[$bit]$invTag\n"
+        )
+      for bit <- 0 until 16 do
+        llBuilder.append(
+          f"Bit ${2000 + bit} 0x00020004 ${64 + bit} SLR=1 Block=SLICE_X50Y80 Latch=BQ Net=target/c1/cycle_cnt_reg[$bit]\n"
+        )
+
+      val llEntries = LogicAllocationParser.parse(llBuilder.toString())
+      assert(llEntries.size == 32)
+      val plan      = LogicAllocationParser.reconcile(fpgaOm, llEntries, strictMode = true)
+      assert(plan.coverage.isComplete)
+      assert(plan.coverage.totalBits == 32)
+      assert(plan.farFrames == Vector(SlrFrameAddr(0, 0x00010002L), SlrFrameAddr(1, 0x00020004L)))
+
+      // Verify UltraScale+ ICAPE3 capture command sequence (CTL1[23], RCFG, 93-word frames, SelectMAP bit-swap)
+      val icapCmds = IcapFrameDecoder.buildCaptureCommandWords(plan)
+      assert(icapCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.WordSync)))
+      assert(icapCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.WordCaptureBit)))
+      assert(icapCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.CmdRcfg)))
+      assert(icapCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.CmdDesync)))
+
+      // Synthesize 93-word SelectMAP-swapped ICAPE3 frames encoding c0.cycle_cnt = 0xdead (bit 0 inverted!) and c1 = 0xbeef
+      val f0Words = Array.fill(IcapFrameDecoder.UltraScalePlusFrameWords)(0)
+      f0Words(1) =
+        IcapFrameDecoder.selectMapBitSwap(0xdead ^ 1) // frameOffset 32..47 -> word 1 bits 0..15, bit 0 inverted
+      val f1Words = Array.fill(IcapFrameDecoder.UltraScalePlusFrameWords)(0)
+      f1Words(2) = IcapFrameDecoder.selectMapBitSwap(0xbeef) // frameOffset 64..79 -> word 2 bits 0..15
+
+      val mem0Chunks = Vector.tabulate(16)(i =>
+        if i == 0 then BigInt("aabbccddeeff0011", 16) else if i == 1 then BigInt("1122334455667788", 16) else BigInt(i)
+      )
+      val mem1Chunks = Vector.tabulate(16)(i => BigInt(0x100 + i))
+
+      val decoded = IcapFrameDecoder.decodeSnapshot(
+        om = fpgaOm,
+        plan = plan,
+        capturedFrames = Map(SlrFrameAddr(0, 0x00010002L) -> f0Words, SlrFrameAddr(1, 0x00020004L) -> f1Words),
+        drainedMemChunks = Map(0 -> mem0Chunks, 1 -> mem1Chunks),
+        targetCycle = 123456L,
+        framesAreBitSwapped = true
+      )
+      assert(decoded.registers.find(_.instancePath == "SnapTop.c0").get.hexValue == "dead")
+      assert(decoded.registers.find(_.instancePath == "SnapTop.c1").get.hexValue == "beef")
+      assert(
+        decoded.memories.find(_.instancePath == "SnapTop.c0").get.hexEntries.head == "1122334455667788aabbccddeeff0011"
+      )
+
+      // Emit simulator-agnostic standard replay bundle (`manifest.json`, `state.json`, `mem/*.hex`, `init_state.sv`, `boundary_stimulus.jsonl`, `replay_tb.sv`)
+      val bundleDir = os.temp.dir(prefix = "zaozi-fame-replay-")
+      try
+        val stim     = Vector(
+          BoundaryStimulusRecord(123456L, "wen_sink", "wen", 1, "1"),
+          BoundaryStimulusRecord(123456L, "addr_sink", "addr", 3, "5"),
+          BoundaryStimulusRecord(123457L, "wen_sink", "wen", 1, "0")
+        )
+        val manifest = ReplayBundleEmitter.emit(
+          outputDir = bundleDir,
+          om = fpgaOm,
+          plan = plan,
+          snapshot = decoded,
+          stimulus = stim,
+          windowCycles = 1000L
+        )
+        assert(manifest.snapshotCycle == 123456L)
+        assert(manifest.farFrameCount == 2)
+        assert(manifest.coverage.isComplete)
+        assert(os.exists(bundleDir / "manifest.json"))
+        assert(os.exists(bundleDir / "state.json"))
+        assert(os.exists(bundleDir / "boundary_stimulus.jsonl"))
+        val initSv   = os.read(bundleDir / "init_state.sv")
+        assert(initSv.contains("u_dut.c0.cycle_cnt = 16'hdead;"))
+        assert(initSv.contains("u_dut.c1.cycle_cnt = 16'hbeef;"))
+        assert(initSv.contains("$readmemh(\"mem/mem_0_sram.hex\", u_dut.c0.sram);"))
+        assert(initSv.contains("$readmemh(\"mem/mem_1_sram.hex\", u_dut.c1.sram);"))
+        val mem0Hex  = os.read.lines(bundleDir / "mem" / "mem_0_sram.hex")
+        assert(mem0Hex.size == 8)
+        assert(mem0Hex.head == "1122334455667788aabbccddeeff0011")
+        val tbSv     = os.read(bundleDir / "replay_tb.sv")
+        assert(tbSv.contains("$fsdbDumpfile"))
+        assert(tbSv.contains("`include \"init_state.sv\""))
+      finally os.remove.all(bundleDir)
 end GoldenGatePassSpec

@@ -212,14 +212,24 @@ final class Fame1TransformPass(
     val clkType  = summon[FirrtlTypeApi].getClock
     val u1Type   = 1.getUInt
 
-    // 1. Inspect Target Island ports & compute true cross-hierarchy ccDeps BEFORE renaming
-    val origPorts  = FirrtlIrUtils.readPorts(origTop)
-    val clockPorts = origPorts.filter(p => p.tpe.isClock && p.direction == FirrtlDirection.In)
+    // 1. Read optional StateSnapshot manifest & inspect Target Island ports BEFORE renaming
+    val snapAttr        = circuit.getDiscardableAttributeByName(FameOm.AttrSnapshotCfgJson)
+    val snapManifestOpt =
+      if !snapAttr.isNull && snapAttr.isString then
+        Some(read[StateSnapshotPass.SnapshotIrManifest](snapAttr.stringAttrGetValue)).filter(_.enabled)
+      else None
+    val origPorts       = FirrtlIrUtils.readPorts(origTop)
+    val drainPortMap    =
+      origPorts.filter(p => StateSnapshotPass.DrainPortNames.contains(p.name)).map(p => p.name -> p).toMap
+    val hasMemDrain     = snapManifestOpt.exists(_.hasMemDrain) && drainPortMap.nonEmpty
+    val enableIcap      = snapManifestOpt.exists(_.enableIcapBridge)
+    val targetPorts     = origPorts.filterNot(p => StateSnapshotPass.DrainPortNames.contains(p.name))
+    val clockPorts      = targetPorts.filter(p => p.tpe.isClock && p.direction == FirrtlDirection.In)
     require(clockPorts.nonEmpty, s"Fame1TransformPass requires at least one input Clock port on top module '$topName'")
-    val clockNames = clockPorts.map(_.name)
-    val inPorts    = origPorts.filter(p => !p.tpe.isClock && p.direction == FirrtlDirection.In)
-    val outPorts   = origPorts.filter(p => !p.tpe.isClock && p.direction == FirrtlDirection.Out)
-    val portCcDeps = analyzeCrossHierarchyCombDeps(graph, origTop)
+    val clockNames      = clockPorts.map(_.name)
+    val inPorts         = targetPorts.filter(p => !p.tpe.isClock && p.direction == FirrtlDirection.In)
+    val outPorts        = targetPorts.filter(p => !p.tpe.isClock && p.direction == FirrtlDirection.Out)
+    val portCcDeps      = analyzeCrossHierarchyCombDeps(graph, origTop)
 
     // 2. Group ports into Syntheke-aware logical Sink / Source channels
     val (sinkChannels, sourceChannels) = groupPortsIntoChannels(circuit, inPorts, outPorts, clockNames)
@@ -248,6 +258,21 @@ final class Fame1TransformPass(
       ),
       parameters = Seq(("CE_TYPE", "SYNC"))
     )
+
+    val u32Type   = 32.getUInt
+    val icapPorts = Seq(
+      ("CLK", clkType, FirrtlDirection.In),
+      ("CSIB", u1Type, FirrtlDirection.In),
+      ("I", u32Type, FirrtlDirection.In),
+      ("RDWRB", u1Type, FirrtlDirection.In),
+      ("AVAIL", u1Type, FirrtlDirection.Out),
+      ("O", u32Type, FirrtlDirection.Out),
+      ("PRDONE", u1Type, FirrtlDirection.Out),
+      ("PRERROR", u1Type, FirrtlDirection.Out)
+    )
+    if enableIcap then
+      FirrtlIrUtils.ensureExtModule(circuit, AbstractIcapStubName, AbstractIcapStubName, icapPorts)
+      FirrtlIrUtils.ensureExtModule(circuit, XilinxIcape3Name, XilinxIcape3Name, icapPorts)
 
     // 4. Rename Target Island top module to `<Top>_fame1_target`
     val origLayersAttr = origTop.getInherentAttributeByName("layers")
@@ -288,6 +313,33 @@ final class Fame1TransformPass(
       wrapFields += ((bfApi.createFirrtlBundleField(s"${oc.name}_source_ready", isFlip = true, u1Type), loc))
       for p <- oc.ports do
         wrapFields += ((bfApi.createFirrtlBundleField(payloadPortName(oc, p), isFlip = false, p.tpe), loc))
+
+    // Optional Host-domain Freeze-Mode Memory Drain ports (when StateSnapshotPass instrumented firrtl.mem)
+    if hasMemDrain then
+      for pName <- Seq(
+                     StateSnapshotPass.PortMemDrainEn,
+                     StateSnapshotPass.PortMemDrainSel,
+                     StateSnapshotPass.PortMemDrainAddr,
+                     StateSnapshotPass.PortMemDrainWord,
+                     StateSnapshotPass.PortMemDrainData
+                   )
+      do
+        drainPortMap.get(pName).foreach { dp =>
+          wrapFields += ((
+            bfApi.createFirrtlBundleField(dp.name, isFlip = dp.direction == FirrtlDirection.In, dp.tpe),
+            loc
+          ))
+        }
+
+    // Optional Host-domain ICAPE3 Readback ports (when enableIcapBridge = true)
+    if enableIcap then
+      wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_csib", isFlip = true, u1Type), loc))
+      wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_i", isFlip = true, u32Type), loc))
+      wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_rdwrb", isFlip = true, u1Type), loc))
+      wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_avail", isFlip = false, u1Type), loc))
+      wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_o", isFlip = false, u32Type), loc))
+      wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_prdone", isFlip = false, u1Type), loc))
+      wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_prerror", isFlip = false, u1Type), loc))
 
     val wrapMod = summon[ModuleApi].op(
       name = topName,
@@ -336,6 +388,7 @@ final class Fame1TransformPass(
 
     val clockEnableMap = mutable.HashMap.empty[String, Value]
     val clockTokenMap  = mutable.HashMap.empty[String, Value]
+    val clockCeMap     = mutable.HashMap.empty[String, Value]
     val newXdcs        = mutable.ArrayBuffer.empty[FameXdcRecord]
 
     for cp <- clockPorts do
@@ -370,6 +423,7 @@ final class Fame1TransformPass(
 
       clockEnableMap(cp.name) = enReg
       clockTokenMap(cp.name) = tokBit
+      clockCeMap(cp.name) = ceVal
 
       val cSpec = clockSpecMap.getOrElse(cp.name, FameClockDomainRecord(cp.name, 1, 1, 1))
       if cSpec.mfmr > 1 then
@@ -489,11 +543,110 @@ final class Fame1TransformPass(
           write(Vector(s"${oc.name}_source_valid", s"${oc.name}_source_ready") ++ oc.ports.map(payloadPortName(oc, _)))
       )
 
-    // 10. Drive `targetCycleFinishing` & `clockChannel_sink_ready`
-    val allTerms = clkValid +: readyCheckTerms.toSeq
-    val finExpr  = FirrtlIrUtils.emitAndAll(body, allTerms, loc)
+    // 10. Drive `targetCycleFinishing` & `clockChannel_sink_ready` (frozen whenever `fame_mem_drain_en == 1`)
+    val freezeGateTerms =
+      if hasMemDrain then Seq(FirrtlIrUtils.emitNot(body, portVal(StateSnapshotPass.PortMemDrainEn), loc))
+      else Seq.empty
+    val allTerms        = (clkValid +: readyCheckTerms.toSeq) ++ freezeGateTerms
+    val finExpr         = FirrtlIrUtils.emitAndAll(body, allTerms, loc)
     FirrtlIrUtils.emitConnect(body, finishing, finExpr, loc)
     FirrtlIrUtils.emitConnect(body, clkReady, finishing, loc)
+
+    // 10b. Wire optional Freeze-Mode Memory Drain (`BUFGCE` synced to primary target clock OR Freeze-Mode drain)
+    if hasMemDrain then
+      val drainEnVal    = portVal(StateSnapshotPass.PortMemDrainEn)
+      val primaryClkCe  = clockCeMap(clockNames.head)
+      val drainClkCe    =
+        FirrtlIrUtils.emitOr(body, primaryClkCe, FirrtlIrUtils.emitAnd(body, drainEnVal, nHostRst, loc), loc)
+      val memCgInstName = ns.newName("fame_mem_drain_clk_buffer")
+      val memCgInst     = FirrtlIrUtils.emitInstanceChoice(
+        block = body,
+        instanceName = memCgInstName,
+        optionName = PlatformOptionName,
+        defaultModule = AbstractClockGateName,
+        caseTargets = Seq(CaseXilinxFpga -> XilinxBufgceName, CaseSimulation -> AbstractClockGateName),
+        ports = cgPorts,
+        loc = loc
+      )
+      FirrtlIrUtils.emitConnect(body, memCgInst.getResult(0), hostClock, loc)
+      FirrtlIrUtils.emitConnect(body, memCgInst.getResult(1), drainClkCe, loc)
+      FirrtlIrUtils.emitConnect(
+        body,
+        innerInst.operation.getResult(drainPortMap(StateSnapshotPass.PortMemDrainClk).index.toLong),
+        memCgInst.getResult(2),
+        loc
+      )
+
+      val drainChPorts = mutable.ArrayBuffer.empty[String]
+      for pName <- Seq(
+                     StateSnapshotPass.PortMemDrainEn,
+                     StateSnapshotPass.PortMemDrainSel,
+                     StateSnapshotPass.PortMemDrainAddr,
+                     StateSnapshotPass.PortMemDrainWord,
+                     StateSnapshotPass.PortMemDrainData
+                   )
+      do
+        drainPortMap.get(pName).foreach { dp =>
+          val wVal = portVal(dp.name)
+          val iVal = innerInst.operation.getResult(dp.index.toLong)
+          if dp.direction == FirrtlDirection.In then FirrtlIrUtils.emitConnect(body, iVal, wVal, loc)
+          else FirrtlIrUtils.emitConnect(body, wVal, iVal, loc)
+          drainChPorts += dp.name
+        }
+
+      newChannels += FameChannelRecord(
+        name = "fame_mem_drain",
+        direction = "Bidirectional",
+        kind = "MemDrainChannel",
+        clockDomain = "host_clock",
+        portsJson = write(drainChPorts.toVector)
+      )
+
+    // 10c. Instantiate optional UltraScale+ `ICAPE3` / `AbstractIcapStub` via CIRCT `firrtl.instance_choice`
+    if enableIcap then
+      val icapInst = FirrtlIrUtils.emitInstanceChoice(
+        block = body,
+        instanceName = ns.newName("fame_icap"),
+        optionName = PlatformOptionName,
+        defaultModule = AbstractIcapStubName,
+        caseTargets = Seq(CaseXilinxFpga -> XilinxIcape3Name, CaseSimulation -> AbstractIcapStubName),
+        ports = icapPorts,
+        loc = loc
+      )
+      FirrtlIrUtils.emitConnect(body, icapInst.getResult(0), hostClock, loc)
+      FirrtlIrUtils.emitConnect(body, icapInst.getResult(1), portVal("fame_icap_csib"), loc)
+      FirrtlIrUtils.emitConnect(body, icapInst.getResult(2), portVal("fame_icap_i"), loc)
+      FirrtlIrUtils.emitConnect(body, icapInst.getResult(3), portVal("fame_icap_rdwrb"), loc)
+      FirrtlIrUtils.emitConnect(body, portVal("fame_icap_avail"), icapInst.getResult(4), loc)
+      FirrtlIrUtils.emitConnect(body, portVal("fame_icap_o"), icapInst.getResult(5), loc)
+      FirrtlIrUtils.emitConnect(body, portVal("fame_icap_prdone"), icapInst.getResult(6), loc)
+      FirrtlIrUtils.emitConnect(body, portVal("fame_icap_prerror"), icapInst.getResult(7), loc)
+
+      newChannels += FameChannelRecord(
+        name = "fame_icap",
+        direction = "Bidirectional",
+        kind = "IcapReadbackChannel",
+        clockDomain = "host_clock",
+        portsJson = write(
+          Vector(
+            "fame_icap_csib",
+            "fame_icap_i",
+            "fame_icap_rdwrb",
+            "fame_icap_avail",
+            "fame_icap_o",
+            "fame_icap_prdone",
+            "fame_icap_prerror"
+          )
+        )
+      )
+      newXdcs += FameXdcRecord(
+        clockDomain = "host_clock",
+        mfmr = 1,
+        constraint = """# UltraScale+ ICAPE3 Readback Capture & Logic Allocation (.ll) settings (UG570)
+                       |set_property BITSTREAM.READBACK.ICAP_SELECT TOP [current_design]
+                       |set_property BIT_READBACK TRUE [current_design]
+                       |# Invoke: write_bitstream -logic_location_file <design>.bit""".stripMargin
+      )
 
     newChannels += FameChannelRecord(
       name = s"${clockChPrefix}_sink",
@@ -522,6 +675,8 @@ object Fame1TransformPass:
   val CaseSimulation:        String = "Simulation"
   val AbstractClockGateName: String = "AbstractClockGate"
   val XilinxBufgceName:      String = "BUFGCE"
+  val AbstractIcapStubName:  String = "AbstractIcapStub"
+  val XilinxIcape3Name:      String = "ICAPE3"
 
   /** Behavioral RTL simulation model for `AbstractClockGate` (`@Simulation` case of `@FamePlatform`). */
   val abstractClockGateVerilog: String =

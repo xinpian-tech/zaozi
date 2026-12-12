@@ -108,6 +108,32 @@ final case class FameClockDomainRecord(
   mfmr:         Int)
     derives ReadWriter
 
+/** Register / LUTRAM state element tracked for `ICAPE3` + `.ll` readback capture. */
+final case class FameStateElementRecord(
+  id:           Int,
+  kind:         String,
+  moduleName:   String,
+  instancePath: String,
+  signalName:   String,
+  width:        Int,
+  clockDomain:  String,
+  dontTouch:    Boolean)
+    derives ReadWriter
+
+/** `firrtl.mem` (BRAM / URAM) tracked for Freeze-Mode readout drain (`FameMemDrain`). */
+final case class FameMemDrainRecord(
+  id:            Int,
+  moduleName:    String,
+  instancePath:  String,
+  memName:       String,
+  depth:         Int,
+  width:         Int,
+  chunkBits:     Int,
+  wordsPerEntry: Int,
+  readLatency:   Int,
+  clockDomain:   String)
+    derives ReadWriter
+
 /** Complete FAME Object Model snapshot persisted inside MLIR (`firrtl.class @FameMetadata` + circuit attributes) and
   * readable after CIRCT lowering via `omlib` (`FameOm.evaluate`).
   */
@@ -122,7 +148,9 @@ final case class FameOmSnapshot(
   prints:         Vector[FamePrintRecord] = Vector.empty,
   telemetrySlots: Vector[FameTelemetrySlotRecord] = Vector.empty,
   channels:       Vector[FameChannelRecord] = Vector.empty,
-  xdcs:           Vector[FameXdcRecord] = Vector.empty)
+  xdcs:           Vector[FameXdcRecord] = Vector.empty,
+  stateElements:  Vector[FameStateElementRecord] = Vector.empty,
+  memDrains:      Vector[FameMemDrainRecord] = Vector.empty)
     derives ReadWriter:
   def toJson: String = write(this, indent = 2)
 
@@ -143,6 +171,8 @@ object FameOm:
   val TelemetrySlotClassName: String = "FameTelemetrySlot"
   val ChannelClassName:       String = "FameChannel"
   val XdcClassName:           String = "FameXdc"
+  val StateElementClassName:  String = "FameStateElement"
+  val MemDrainClassName:      String = "FameMemDrain"
 
   // Standard MLIR discardable attributes used for pure IR-to-IR handoff across passes
   val AttrOmJson:            String = "fame.om_json"
@@ -152,6 +182,7 @@ object FameOm:
   val AttrFlitWidth:         String = "fame.flit_width"
   val AttrChannelGroupsJson: String = "fame.channel_groups_json"
   val AttrDisableIffPort:    String = "fame.disable_iff_port"
+  val AttrSnapshotCfgJson:   String = "fame.snapshot_cfg_json"
 
   private val managedClassNames: Set[String] = Set(
     RootClassName,
@@ -163,7 +194,9 @@ object FameOm:
     PrintClassName,
     TelemetrySlotClassName,
     ChannelClassName,
-    XdcClassName
+    XdcClassName,
+    StateElementClassName,
+    MemDrainClassName
   )
 
   private enum PropFieldKind:
@@ -393,15 +426,15 @@ object FameOm:
       op.destroy()
     }
 
-    val clkSchema  = Seq(
+    val clkSchema   = Seq(
       "name"         -> PropFieldKind.Str,
       "freqRatioNum" -> PropFieldKind.IntVal,
       "freqRatioDen" -> PropFieldKind.IntVal,
       "mfmr"         -> PropFieldKind.IntVal
     )
-    val rstSchema  =
+    val rstSchema   =
       Seq("moduleName" -> PropFieldKind.Str, "portPath" -> PropFieldKind.Str, "originalKind" -> PropFieldKind.Str)
-    val brgSchema  = Seq(
+    val brgSchema   = Seq(
       "name"         -> PropFieldKind.Str,
       "protocolKind" -> PropFieldKind.Str,
       "direction"    -> PropFieldKind.Str,
@@ -411,7 +444,7 @@ object FameOm:
       "isTelemetry"  -> PropFieldKind.BoolVal,
       "paramsJson"   -> PropFieldKind.Str
     )
-    val ltlSchema  = Seq(
+    val ltlSchema   = Seq(
       "id"           -> PropFieldKind.IntVal,
       "moduleName"   -> PropFieldKind.Str,
       "instancePath" -> PropFieldKind.Str,
@@ -420,7 +453,7 @@ object FameOm:
       "opSummary"    -> PropFieldKind.Str,
       "kind"         -> PropFieldKind.Str
     )
-    val evtSchema  = Seq(
+    val evtSchema   = Seq(
       "id"           -> PropFieldKind.IntVal,
       "kind"         -> PropFieldKind.Str,
       "moduleName"   -> PropFieldKind.Str,
@@ -429,7 +462,7 @@ object FameOm:
       "message"      -> PropFieldKind.Str,
       "clockDomain"  -> PropFieldKind.Str
     )
-    val prtSchema  = Seq(
+    val prtSchema   = Seq(
       "id"            -> PropFieldKind.IntVal,
       "moduleName"    -> PropFieldKind.Str,
       "instancePath"  -> PropFieldKind.Str,
@@ -438,7 +471,7 @@ object FameOm:
       "argWidthsJson" -> PropFieldKind.Str,
       "clockDomain"   -> PropFieldKind.Str
     )
-    val slotSchema = Seq(
+    val slotSchema  = Seq(
       "slotName"    -> PropFieldKind.Str,
       "clockDomain" -> PropFieldKind.Str,
       "flitWidth"   -> PropFieldKind.IntVal,
@@ -446,25 +479,49 @@ object FameOm:
       "eventCount"  -> PropFieldKind.IntVal,
       "printCount"  -> PropFieldKind.IntVal
     )
-    val chSchema   = Seq(
+    val chSchema    = Seq(
       "name"        -> PropFieldKind.Str,
       "direction"   -> PropFieldKind.Str,
       "kind"        -> PropFieldKind.Str,
       "clockDomain" -> PropFieldKind.Str,
       "portsJson"   -> PropFieldKind.Str
     )
-    val xdcSchema  =
+    val xdcSchema   =
       Seq("clockDomain" -> PropFieldKind.Str, "mfmr" -> PropFieldKind.IntVal, "constraint" -> PropFieldKind.Str)
+    val stateSchema = Seq(
+      "id"           -> PropFieldKind.IntVal,
+      "kind"         -> PropFieldKind.Str,
+      "moduleName"   -> PropFieldKind.Str,
+      "instancePath" -> PropFieldKind.Str,
+      "signalName"   -> PropFieldKind.Str,
+      "width"        -> PropFieldKind.IntVal,
+      "clockDomain"  -> PropFieldKind.Str,
+      "dontTouch"    -> PropFieldKind.BoolVal
+    )
+    val memSchema   = Seq(
+      "id"            -> PropFieldKind.IntVal,
+      "moduleName"    -> PropFieldKind.Str,
+      "instancePath"  -> PropFieldKind.Str,
+      "memName"       -> PropFieldKind.Str,
+      "depth"         -> PropFieldKind.IntVal,
+      "width"         -> PropFieldKind.IntVal,
+      "chunkBits"     -> PropFieldKind.IntVal,
+      "wordsPerEntry" -> PropFieldKind.IntVal,
+      "readLatency"   -> PropFieldKind.IntVal,
+      "clockDomain"   -> PropFieldKind.Str
+    )
 
-    val clkTpe  = emitRecordClass(cBody, ClockDomainClassName, clkSchema, loc)
-    val rstTpe  = emitRecordClass(cBody, CoercedResetClassName, rstSchema, loc)
-    val brgTpe  = emitRecordClass(cBody, BridgeClassName, brgSchema, loc)
-    val ltlTpe  = emitRecordClass(cBody, LtlMonitorClassName, ltlSchema, loc)
-    val evtTpe  = emitRecordClass(cBody, EventClassName, evtSchema, loc)
-    val prtTpe  = emitRecordClass(cBody, PrintClassName, prtSchema, loc)
-    val slotTpe = emitRecordClass(cBody, TelemetrySlotClassName, slotSchema, loc)
-    val chTpe   = emitRecordClass(cBody, ChannelClassName, chSchema, loc)
-    val xdcTpe  = emitRecordClass(cBody, XdcClassName, xdcSchema, loc)
+    val clkTpe   = emitRecordClass(cBody, ClockDomainClassName, clkSchema, loc)
+    val rstTpe   = emitRecordClass(cBody, CoercedResetClassName, rstSchema, loc)
+    val brgTpe   = emitRecordClass(cBody, BridgeClassName, brgSchema, loc)
+    val ltlTpe   = emitRecordClass(cBody, LtlMonitorClassName, ltlSchema, loc)
+    val evtTpe   = emitRecordClass(cBody, EventClassName, evtSchema, loc)
+    val prtTpe   = emitRecordClass(cBody, PrintClassName, prtSchema, loc)
+    val slotTpe  = emitRecordClass(cBody, TelemetrySlotClassName, slotSchema, loc)
+    val chTpe    = emitRecordClass(cBody, ChannelClassName, chSchema, loc)
+    val xdcTpe   = emitRecordClass(cBody, XdcClassName, xdcSchema, loc)
+    val stateTpe = emitRecordClass(cBody, StateElementClassName, stateSchema, loc)
+    val memTpe   = emitRecordClass(cBody, MemDrainClassName, memSchema, loc)
 
     val ft       = summon[FirrtlTypeApi]
     val na       = summon[NamedAttributeApi]
@@ -479,7 +536,9 @@ object FameOm:
       ("prints", ft.getList(prtTpe)),
       ("telemetrySlots", ft.getList(slotTpe)),
       ("channels", ft.getList(chTpe)),
-      ("xdcs", ft.getList(xdcTpe))
+      ("xdcs", ft.getList(xdcTpe)),
+      ("stateElements", ft.getList(stateTpe)),
+      ("memDrains", ft.getList(memTpe))
     )
 
     val rootCls = summon[OperationApi].operationCreate(
@@ -677,6 +736,56 @@ object FameOm:
       ),
       loc
     )
+    emitPropAssign(
+      rBody,
+      rBody.getArgument(11),
+      emitRecordList(
+        rBody,
+        "st",
+        stateTpe,
+        stateSchema,
+        snapshot.stateElements.map(s =>
+          Seq(
+            IntProp(s.id),
+            StrProp(s.kind),
+            StrProp(s.moduleName),
+            StrProp(s.instancePath),
+            StrProp(s.signalName),
+            IntProp(s.width),
+            StrProp(s.clockDomain),
+            BoolProp(s.dontTouch)
+          )
+        ),
+        loc
+      ),
+      loc
+    )
+    emitPropAssign(
+      rBody,
+      rBody.getArgument(12),
+      emitRecordList(
+        rBody,
+        "mem",
+        memTpe,
+        memSchema,
+        snapshot.memDrains.map(m =>
+          Seq(
+            IntProp(m.id),
+            StrProp(m.moduleName),
+            StrProp(m.instancePath),
+            StrProp(m.memName),
+            IntProp(m.depth),
+            IntProp(m.width),
+            IntProp(m.chunkBits),
+            IntProp(m.wordsPerEntry),
+            IntProp(m.readLatency),
+            StrProp(m.clockDomain)
+          )
+        ),
+        loc
+      ),
+      loc
+    )
     cBody.appendOwnedOperation(rootCls)
 
   /** Evaluates the lowered CIRCT `om.class @FameMetadata` directly from `loweredModule` via `omlib`. */
@@ -776,6 +885,32 @@ object FameOm:
           portsJson = m("portsJson").str
         )
       ),
-      xdcs = listObjs("xdcs").map(m => FameXdcRecord(m("clockDomain").str, m("mfmr").int.toInt, m("constraint").str))
+      xdcs = listObjs("xdcs").map(m => FameXdcRecord(m("clockDomain").str, m("mfmr").int.toInt, m("constraint").str)),
+      stateElements = listObjs("stateElements").map(m =>
+        FameStateElementRecord(
+          id = m("id").int.toInt,
+          kind = m("kind").str,
+          moduleName = m("moduleName").str,
+          instancePath = m("instancePath").str,
+          signalName = m("signalName").str,
+          width = m("width").int.toInt,
+          clockDomain = m("clockDomain").str,
+          dontTouch = m("dontTouch").bool
+        )
+      ),
+      memDrains = listObjs("memDrains").map(m =>
+        FameMemDrainRecord(
+          id = m("id").int.toInt,
+          moduleName = m("moduleName").str,
+          instancePath = m("instancePath").str,
+          memName = m("memName").str,
+          depth = m("depth").int.toInt,
+          width = m("width").int.toInt,
+          chunkBits = m("chunkBits").int.toInt,
+          wordsPerEntry = m("wordsPerEntry").int.toInt,
+          readLatency = m("readLatency").int.toInt,
+          clockDomain = m("clockDomain").str
+        )
+      )
     )
 end FameOm

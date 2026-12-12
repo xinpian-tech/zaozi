@@ -24,19 +24,24 @@ enum TargetPlatform:
 
 /** Configuration for the modern CIRCT / Syntheke FAME Golden Gate compilation pipeline. */
 final case class GoldenGateConfig(
-  platform:            TargetPlatform = TargetPlatform.XilinxFpga,
-  codecCase:           String = ZeroSkipRleCodec.caseName,
-  codecs:              Seq[FameCompressionCodec] = Seq(ZeroSkipRleCodec, SparseChunkCodec),
-  defaultFlitWidth:    Int = 64,
-  coerceAsyncReset:    Boolean = true,
-  synthLtl:            Boolean = true,
-  ltlMaxEventually:    Int = 64,
-  ltlAssumeMode:       LtlAssumeMode = LtlAssumeMode.Strip,
-  extractSignals:      Boolean = true,
-  encodeTelemetry:     Boolean = true,
-  fame1Transform:      Boolean = true,
-  dutModuleName:       Option[String] = None,
-  enableLayersForFpga: Boolean = true)
+  platform:               TargetPlatform = TargetPlatform.XilinxFpga,
+  codecCase:              String = ZeroSkipRleCodec.caseName,
+  codecs:                 Seq[FameCompressionCodec] = Seq(ZeroSkipRleCodec, SparseChunkCodec),
+  defaultFlitWidth:       Int = 64,
+  coerceAsyncReset:       Boolean = true,
+  synthLtl:               Boolean = true,
+  ltlMaxEventually:       Int = 64,
+  ltlAssumeMode:          LtlAssumeMode = LtlAssumeMode.Strip,
+  extractSignals:         Boolean = true,
+  encodeTelemetry:        Boolean = true,
+  enableStateSnapshot:    Boolean = false,
+  preserveStateDontTouch: Boolean = true,
+  enableMemFreezeDrain:   Boolean = true,
+  enableIcapBridge:       Boolean = true,
+  memDrainChunkBits:      Int = 64,
+  fame1Transform:         Boolean = true,
+  dutModuleName:          Option[String] = None,
+  enableLayersForFpga:    Boolean = true)
 
 /** Output artifacts produced by [[GoldenGatePipeline.compileToVerilog]]. */
 final case class GoldenGateResult(
@@ -70,6 +75,14 @@ object GoldenGatePipeline:
     if cfg.encodeTelemetry then
       val defCodec = cfg.codecs.find(_.caseName == cfg.codecCase).orElse(cfg.codecs.headOption)
       buf += new TelemetryEncoderPass(codecs = cfg.codecs, defaultCodec = defCodec)
+    if cfg.enableStateSnapshot then
+      buf += new StateSnapshotPass(
+        preserveStateDontTouch = cfg.preserveStateDontTouch,
+        enableMemFreezeDrain = cfg.enableMemFreezeDrain,
+        enableIcapBridge = cfg.enableIcapBridge,
+        memDrainChunkBits = cfg.memDrainChunkBits,
+        dutModuleName = cfg.dutModuleName
+      )
     if cfg.fame1Transform then buf += new Fame1TransformPass()
     buf.result()
 

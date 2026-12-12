@@ -166,6 +166,49 @@ object FameTelemetryProtocol extends Protocol:
       )
     )
 
+/** Dedicated Syntheke Protocol for Host-domain Freeze-Mode State Snapshot (`ICAPE3` + `FameMemDrain`).
+  *
+  * Strictly separated from functional I/O Bridges and target-clock Telemetry Slots: operates in `hostClock` domain
+  * while `BUFGCE` holds DUT FFs frozen.
+  */
+final case class FameSnapshotEndpoint(
+  flitWidth:   Int = 64,
+  hasIcap:     Boolean = true,
+  hasMemDrain: Boolean = true)
+    derives Writer
+
+final case class FameSnapshotEdge(
+  flitWidth:   Int,
+  hasIcap:     Boolean,
+  hasMemDrain: Boolean)
+    derives Writer
+
+object FameSnapshotProtocol extends Protocol:
+  type Down = FameSnapshotEndpoint
+  type Up   = FameSnapshotEndpoint
+  type Edge = FameSnapshotEdge
+
+  def negotiate(down: Down, up: Up, check: Protocol.Check): Edge =
+    check(down.flitWidth == up.flitWidth, s"Snapshot flitWidth mismatch: ${down.flitWidth} != ${up.flitWidth}")
+    check(down.flitWidth >= 32, s"Snapshot flitWidth must be >= 32, got ${down.flitWidth}")
+    FameSnapshotEdge(
+      flitWidth = down.flitWidth,
+      hasIcap = down.hasIcap && up.hasIcap,
+      hasMemDrain = down.hasMemDrain && up.hasMemDrain
+    )
+
+  def portType(edge: Edge): ProtocolInterface.Bundle =
+    ProtocolInterface.Bundle(
+      Vector(
+        ProtocolInterface.Field("cmd_valid", ProtocolInterface.Bool, flipped = true),
+        ProtocolInterface.Field("cmd_ready", ProtocolInterface.Bool, flipped = false),
+        ProtocolInterface.Field("cmd_flit", ProtocolInterface.UInt(edge.flitWidth), flipped = true),
+        ProtocolInterface.Field("resp_valid", ProtocolInterface.Bool, flipped = false),
+        ProtocolInterface.Field("resp_ready", ProtocolInterface.Bool, flipped = true),
+        ProtocolInterface.Field("resp_flit", ProtocolInterface.UInt(edge.flitWidth), flipped = false)
+      )
+    )
+
 /** Hardware parameter for a Syntheke-placed [[FameTelemetrySlot]] placeholder generator (1 per target clock domain). */
 final case class FameTelemetrySlotParam(
   slotName:    String,
