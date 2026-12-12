@@ -23,6 +23,14 @@ public:
     sim.set_mem_drain_enable(false);
     return out;
   }
+
+  static void restore_sram_256x32(SimIf& sim, const std::vector<uint32_t>& words) {
+    sim.set_mem_drain_enable(true);
+    for (uint32_t a = 0; a < words.size(); ++a) {
+      sim.write_mem_drain_word(0, a, 0, static_cast<uint64_t>(words[a]));
+    }
+    sim.set_mem_drain_enable(false);
+  }
 };
 
 } // namespace zaozi::fame

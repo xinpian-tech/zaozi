@@ -39,9 +39,10 @@ public:
   virtual StepOutputs step_target_cycle(const StepInputs& in) = 0;
   virtual uint64_t target_cycles() const = 0;
 
-  // Freeze-Mode unified firrtl.mem readout (`FameMemDrain`)
+  // Freeze-Mode unified firrtl.mem readout & writeback (`FameMemDrain` / `FameMemRestore`)
   virtual void set_mem_drain_enable(bool en) = 0;
   virtual uint64_t read_mem_drain_word(uint32_t mem_sel, uint32_t addr, uint32_t word_idx) = 0;
+  virtual void write_mem_drain_word(uint32_t mem_sel, uint32_t addr, uint32_t word_idx, uint64_t wdata) = 0;
 };
 
 } // namespace zaozi::fame

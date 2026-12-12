@@ -308,6 +308,10 @@ final class StateSnapshotPass(
         FirrtlIrUtils.appendPortToModule(mod, StateSnapshotPass.PortMemDrainAddr, addrType, FirrtlDirection.In, loc)
       val pWord   =
         FirrtlIrUtils.appendPortToModule(mod, StateSnapshotPass.PortMemDrainWord, wordType, FirrtlDirection.In, loc)
+      val pWe     =
+        FirrtlIrUtils.appendPortToModule(mod, StateSnapshotPass.PortMemDrainWe, u1Type, FirrtlDirection.In, loc)
+      val pWdata  =
+        FirrtlIrUtils.appendPortToModule(mod, StateSnapshotPass.PortMemDrainWdata, dataType, FirrtlDirection.In, loc)
       val pData   =
         FirrtlIrUtils.appendPortToModule(mod, StateSnapshotPass.PortMemDrainData, dataType, FirrtlDirection.Out, loc)
 
@@ -315,28 +319,31 @@ final class StateSnapshotPass(
       val dataTerms = mutable.ArrayBuffer.empty[Value]
       var relOffset = 0
 
-      // 4a. Instrument every local `firrtl.mem` in `mod`
+      // 4a. Instrument every local `firrtl.mem` in `mod` (bidirectional Freeze-Mode Drain + Restore!)
       for mInfo <- localMemsByMod.getOrElse(modName, Vector.empty) do
-        // Emit `mySel` BEFORE `mInfo.op` so it dominates all in-place connect rewrites on `mInfo.op`'s subfields
+        // Emit `mySel` & `myWr` BEFORE `mInfo.op` so they dominate all in-place connect rewrites on `mInfo.op`'s subfields
         val beforeMem = Some(mInfo.op)
         val myIdConst = FirrtlIrUtils.emitConstUInt(body, selBits, relOffset, loc, before = beforeMem)
         val eqSel     = FirrtlIrUtils.emitEq(body, pSel, myIdConst, loc, before = beforeMem)
         val mySel     = FirrtlIrUtils.emitAnd(body, pActive, eqSel, loc, before = beforeMem)
+        val myWr      = FirrtlIrUtils.emitAnd(body, mySel, pWe, loc, before = beforeMem)
         val chunkVal  = rewriteSingleMemForFreezeDrain(
           body = body,
           mInfo = mInfo,
           drainClk = pClk,
           drainEn = pEn,
           mySel = mySel,
+          myWr = myWr,
           drainAddr = pAddr,
           drainWord = pWord,
+          drainWdata = pWdata,
           wordBits = wordBits,
           loc = loc
         )
         dataTerms += FirrtlIrUtils.emitMux(body, mySel, chunkVal, zeroChunk, loc)
         relOffset += 1
 
-      // 4b. Rebuild child instances that have totalCount > 0 to append the 7 drain ports
+      // 4b. Rebuild child instances that have totalCount > 0 to append the 9 bidirectional drain/restore ports
       val childInsts = FirrtlIrUtils.opsIn(body).filter { op =>
         op.getName.str == "firrtl.instance" && {
           val callee = op.getInherentAttributeByName("moduleName").flatSymbolRefAttrGetValue
@@ -353,6 +360,8 @@ final class StateSnapshotPass(
           (StateSnapshotPass.PortMemDrainSel, selType, FirrtlDirection.In),
           (StateSnapshotPass.PortMemDrainAddr, addrType, FirrtlDirection.In),
           (StateSnapshotPass.PortMemDrainWord, wordType, FirrtlDirection.In),
+          (StateSnapshotPass.PortMemDrainWe, u1Type, FirrtlDirection.In),
+          (StateSnapshotPass.PortMemDrainWdata, dataType, FirrtlDirection.In),
           (StateSnapshotPass.PortMemDrainData, dataType, FirrtlDirection.Out)
         )
         val oldNum   = instOp.getNumResults.toInt
@@ -363,7 +372,9 @@ final class StateSnapshotPass(
         val cSel     = newInst.getResult((oldNum + 3).toLong)
         val cAddr    = newInst.getResult((oldNum + 4).toLong)
         val cWord    = newInst.getResult((oldNum + 5).toLong)
-        val cData    = newInst.getResult((oldNum + 6).toLong)
+        val cWe      = newInst.getResult((oldNum + 6).toLong)
+        val cWdata   = newInst.getResult((oldNum + 7).toLong)
+        val cData    = newInst.getResult((oldNum + 8).toLong)
 
         val loConst  = FirrtlIrUtils.emitConstUInt(body, selBits, relOffset, loc)
         val hiConst  = FirrtlIrUtils.emitConstUInt(body, selBits, relOffset + childCnt - 1, loc)
@@ -379,6 +390,8 @@ final class StateSnapshotPass(
         FirrtlIrUtils.emitConnect(body, cSel, childSel, loc)
         FirrtlIrUtils.emitConnect(body, cAddr, pAddr, loc)
         FirrtlIrUtils.emitConnect(body, cWord, pWord, loc)
+        FirrtlIrUtils.emitConnect(body, cWe, pWe, loc)
+        FirrtlIrUtils.emitConnect(body, cWdata, pWdata, loc)
         dataTerms += FirrtlIrUtils.emitMux(body, inRange, cData, zeroChunk, loc)
 
         relOffset += childCnt
@@ -390,27 +403,32 @@ final class StateSnapshotPass(
 
     Some(DrainBusParams(grandTotal, selBits, addrBits, wordBits))
 
-  /** Rewrites a single `firrtl.mem` in place:
-    *   - Connects every port's `clk` to `drainClk` (`fame_mem_clk` BUFGCE)
-    *   - Gates every write port's `en` and readwrite port's `wmode` with `!drainEn`
+  /** Rewrites a single `firrtl.mem` in place for bidirectional Freeze-Mode Snapshot (Drain + Restore):
+    *   - Connects every port's `clk` to `drainClk` (`fame_mem_drain_clk` BUFGCE)
     *   - Reuses an existing read or readwrite port's `addr`/`en` during `mySel == 1` to stream out 64-bit chunks
+    *   - Reuses an existing write or readwrite port during `mySel == 1 && drainWe == 1` to write back restored chunks
+    *     (staging lower chunks when `dataWidth > chunkBits`), while write-protecting all normal writes when
+    *     `drainEn == 1`
     */
   private def rewriteSingleMemForFreezeDrain(
-    body:      Block,
-    mInfo:     MemInfo,
-    drainClk:  Value,
-    drainEn:   Value,
-    mySel:     Value,
-    drainAddr: Value,
-    drainWord: Value,
-    wordBits:  Int,
-    loc:       Location
+    body:       Block,
+    mInfo:      MemInfo,
+    drainClk:   Value,
+    drainEn:    Value,
+    mySel:      Value,
+    myWr:       Value,
+    drainAddr:  Value,
+    drainWord:  Value,
+    drainWdata: Value,
+    wordBits:   Int,
+    loc:        Location
   )(
     using Arena,
     Context
   ): Value =
     val memOp    = mInfo.op
     val numPorts = memOp.getNumResults.toInt
+    val numWords = math.max(1, (mInfo.dataWidth + memDrainChunkBits - 1) / memDrainChunkBits)
 
     // Helper: replace the RHS of every connect driving `subfield(portVal, fieldName)` using `transform(origRhs, beforeOp)`
     def rewritePortFieldConnect(
@@ -448,9 +466,19 @@ final class StateSnapshotPass(
           FirrtlIrUtils.emitConnect(body, sf, fallback(None), loc)
       }
 
+    def fitAddr(targetW: Int, before: Option[Operation]): Value =
+      val drainW = math.max(1, drainAddr.getType.getBitWidth(ignoreFlip = true).toInt)
+      if targetW <= drainW then FirrtlIrUtils.emitBits(body, drainAddr, targetW - 1, 0, loc, before = before)
+      else
+        val pad = FirrtlIrUtils.emitConstUInt(body, targetW - drainW, 0, loc, before = before)
+        FirrtlIrUtils.emitCat(body, pad, drainAddr, loc, before = before)
+
     // Classify every port of `memOp`
-    var chosenReadIdx: Option[(Int, String)] = None // (portIdx, rdataFieldName)
-    for pIdx <- 0 until numPorts do
+    var chosenReadIdx:  Option[(Int, String)]                  = None // (portIdx, rdataFieldName)
+    var chosenWriteIdx: Option[(Int, Boolean, String, String)] =
+      None // (portIdx, isRW, dataFieldName, maskFieldName)
+
+    val portKinds = (0 until numPorts).map { pIdx =>
       val pVal     = memOp.getResult(pIdx.toLong)
       val pTpe     = pVal.getType
       val hasWmode = FirrtlIrUtils.bundleFieldIndexOpt(pTpe, "wmode").isDefined
@@ -462,11 +490,112 @@ final class StateSnapshotPass(
       val isRW     = hasWmode && hasRdata
       val isWrite  = !hasWmode && hasMask
 
+      if isRead && chosenReadIdx.forall(_._2 != "data") then chosenReadIdx = Some((pIdx, "data"))
+      else if isRW && chosenReadIdx.isEmpty then chosenReadIdx = Some((pIdx, "rdata"))
+
+      if isWrite && chosenWriteIdx.forall(_._2) then
+        val mField = if FirrtlIrUtils.bundleFieldIndexOpt(pTpe, "mask").isDefined then "mask" else "wmask"
+        chosenWriteIdx = Some((pIdx, false, "data", mField))
+      else if isRW && chosenWriteIdx.isEmpty then
+        val mField = if FirrtlIrUtils.bundleFieldIndexOpt(pTpe, "wmask").isDefined then "wmask" else "mask"
+        chosenWriteIdx = Some((pIdx, true, "wdata", mField))
+
+      (pIdx, pVal, isRead, isRW, isWrite)
+    }
+
+    // Build Freeze-Mode restore commit enable & full-width write payload (staged if `numWords > 1`)
+    val (commitWrVal, restoreFlatVal) =
+      if chosenWriteIdx.isEmpty then (FirrtlIrUtils.emitConstUInt(body, 1, 0, loc, before = Some(memOp)), drainWdata)
+      else if numWords == 1 then
+        val sliced =
+          if mInfo.dataWidth == memDrainChunkBits then drainWdata
+          else FirrtlIrUtils.emitBits(body, drainWdata, mInfo.dataWidth - 1, 0, loc, before = Some(memOp))
+        (myWr, sliced)
+      else
+        val stageRegs = (0 until numWords - 1).map { wIdx =>
+          val r     = FirrtlIrUtils.emitReg(
+            body,
+            s"fame_mem_wr_stage_${mInfo.memName}_$wIdx",
+            memDrainChunkBits.getUInt,
+            drainClk,
+            loc = loc,
+            before = Some(memOp)
+          )
+          val wC    = FirrtlIrUtils.emitConstUInt(body, wordBits, wIdx, loc, before = Some(memOp))
+          val hitW  = FirrtlIrUtils.emitAnd(
+            body,
+            myWr,
+            FirrtlIrUtils.emitEq(body, drainWord, wC, loc, before = Some(memOp)),
+            loc,
+            before = Some(memOp)
+          )
+          val nextR = FirrtlIrUtils.emitMux(body, hitW, drainWdata, r, loc, before = Some(memOp))
+          FirrtlIrUtils.emitConnect(body, r, nextR, loc, before = Some(memOp))
+          r
+        }
+        val lastC     = FirrtlIrUtils.emitConstUInt(body, wordBits, numWords - 1, loc, before = Some(memOp))
+        val isLast    = FirrtlIrUtils.emitEq(body, drainWord, lastC, loc, before = Some(memOp))
+        val commit    = FirrtlIrUtils.emitAnd(body, myWr, isLast, loc, before = Some(memOp))
+        val topBits   = mInfo.dataWidth - (numWords - 1) * memDrainChunkBits
+        val topSlice  =
+          if topBits == memDrainChunkBits then drainWdata
+          else FirrtlIrUtils.emitBits(body, drainWdata, topBits - 1, 0, loc, before = Some(memOp))
+        val fullFlat  = stageRegs.reverse.foldLeft(topSlice) { (hiAcc, loChunk) =>
+          FirrtlIrUtils.emitCat(body, hiAcc, loChunk, loc, before = Some(memOp))
+        }
+        (commit, fullFlat)
+
+    def castRestoreData(targetTpe: Type, before: Option[Operation]): Value =
+      if targetTpe.isUInt then restoreFlatVal
+      else FirrtlIrUtils.emitBitCast(body, restoreFlatVal, targetTpe, loc, before = before)
+
+    def emitAllOnesForType(tpe: Type, before: Option[Operation]): Value =
+      val w     = math.max(1, tpe.getBitWidth(ignoreFlip = true).toInt)
+      val onesU = FirrtlIrUtils.emitConstUInt(body, w, (BigInt(1) << w) - 1, loc, before = before)
+      if tpe.isUInt then onesU else FirrtlIrUtils.emitBitCast(body, onesU, tpe, loc, before = before)
+
+    val chosenWritePortIdx = chosenWriteIdx.map(_._1).getOrElse(-1)
+
+    for (pIdx, pVal, _, isRW, isWrite) <- portKinds do
       // 1. Route every port's clock to `fame_mem_drain_clk`
       rewritePortFieldConnect(pVal, "clk", _ => drainClk)((_, _) => drainClk)
 
-      // 2. Write-protect write ports (`en &= !drainEn`) and readwrite ports (`wmode &= !drainEn`)
-      if isWrite then
+      // 2. Write-protect normal writes when `drainEn == 1`, and mux Freeze-Mode Restore onto the chosen write/RW port
+      if pIdx == chosenWritePortIdx then
+        val (_, isChosenRw, wDataField, wMaskField) = chosenWriteIdx.get
+        if !isChosenRw then
+          rewritePortFieldConnect(pVal, "en", _ => commitWrVal) { (orig, before) =>
+            FirrtlIrUtils.emitMux(body, drainEn, commitWrVal, orig, loc, before = Some(before))
+          }
+          rewritePortFieldConnect(pVal, "addr", b => fitAddr(mInfo.addrBits, b)) { (orig, before) =>
+            val origW = math.max(1, orig.getType.getBitWidth(ignoreFlip = true).toInt)
+            FirrtlIrUtils.emitMux(body, commitWrVal, fitAddr(origW, Some(before)), orig, loc, before = Some(before))
+          }
+        else
+          rewritePortFieldConnect(pVal, "wmode", _ => commitWrVal) { (orig, before) =>
+            FirrtlIrUtils.emitMux(body, drainEn, commitWrVal, orig, loc, before = Some(before))
+          }
+        rewritePortFieldConnect(
+          pVal,
+          wDataField,
+          b =>
+            val fIdx = FirrtlIrUtils.bundleFieldIndexOpt(pVal.getType, wDataField).get
+            castRestoreData(pVal.getType.getBundleFieldByIndex(fIdx).getType, b)
+        ) { (orig, before) =>
+          val rVal = castRestoreData(orig.getType, Some(before))
+          FirrtlIrUtils.emitMux(body, commitWrVal, rVal, orig, loc, before = Some(before))
+        }
+        rewritePortFieldConnect(
+          pVal,
+          wMaskField,
+          b =>
+            val fIdx = FirrtlIrUtils.bundleFieldIndexOpt(pVal.getType, wMaskField).get
+            emitAllOnesForType(pVal.getType.getBundleFieldByIndex(fIdx).getType, b)
+        ) { (orig, before) =>
+          val all1 = emitAllOnesForType(orig.getType, Some(before))
+          FirrtlIrUtils.emitMux(body, commitWrVal, all1, orig, loc, before = Some(before))
+        }
+      else if isWrite then
         rewritePortFieldConnect(pVal, "en", b => FirrtlIrUtils.emitConstUInt(body, 1, 0, loc, b)) { (orig, before) =>
           val notDrain = FirrtlIrUtils.emitNot(body, drainEn, loc, before = Some(before))
           FirrtlIrUtils.emitAnd(body, orig, notDrain, loc, before = Some(before))
@@ -476,10 +605,6 @@ final class StateSnapshotPass(
           val notDrain = FirrtlIrUtils.emitNot(body, drainEn, loc, before = Some(before))
           FirrtlIrUtils.emitAnd(body, orig, notDrain, loc, before = Some(before))
         }
-
-      // 3. Pick a pure read port preferentially, else a readwrite port
-      if isRead && chosenReadIdx.forall(_._2 != "data") then chosenReadIdx = Some((pIdx, "data"))
-      else if isRW && chosenReadIdx.isEmpty then chosenReadIdx = Some((pIdx, "rdata"))
 
     val (readPortIdx, rdataField) = chosenReadIdx.getOrElse(
       throw new IllegalStateException(
@@ -496,16 +621,10 @@ final class StateSnapshotPass(
     rewritePortFieldConnect(
       rpVal,
       "addr",
-      b => FirrtlIrUtils.emitBits(body, drainAddr, mInfo.addrBits - 1, 0, loc, b)
+      b => fitAddr(mInfo.addrBits, b)
     ) { (orig, before) =>
-      val origW  = math.max(1, orig.getType.getBitWidth(ignoreFlip = true).toInt)
-      val drainW = math.max(1, drainAddr.getType.getBitWidth(ignoreFlip = true).toInt)
-      val fitted =
-        if origW <= drainW then FirrtlIrUtils.emitBits(body, drainAddr, origW - 1, 0, loc, before = Some(before))
-        else
-          val pad = FirrtlIrUtils.emitConstUInt(body, origW - drainW, 0, loc, before = Some(before))
-          FirrtlIrUtils.emitCat(body, pad, drainAddr, loc, before = Some(before))
-      FirrtlIrUtils.emitMux(body, mySel, fitted, orig, loc, before = Some(before))
+      val origW = math.max(1, orig.getType.getBitWidth(ignoreFlip = true).toInt)
+      FirrtlIrUtils.emitMux(body, mySel, fitAddr(origW, Some(before)), orig, loc, before = Some(before))
     }
 
     // Tap `rdata`, flatten to UInt<dataWidth>, slice into `memDrainChunkBits`-wide words, and mux by `drainWord`
@@ -516,8 +635,7 @@ final class StateSnapshotPass(
       else if rawTpe.isSInt then FirrtlIrUtils.emitAsUInt(body, rawData, loc)
       else FirrtlIrUtils.emitBitCast(body, rawData, mInfo.dataWidth.getUInt, loc)
 
-    val numWords = math.max(1, (mInfo.dataWidth + memDrainChunkBits - 1) / memDrainChunkBits)
-    val chunks   = (0 until numWords).map { wIdx =>
+    val chunks = (0 until numWords).map { wIdx =>
       val lo  = wIdx * memDrainChunkBits
       val hi  = math.min(mInfo.dataWidth - 1, lo + memDrainChunkBits - 1)
       val raw = FirrtlIrUtils.emitBits(body, flatBits, hi, lo, loc)
@@ -547,6 +665,8 @@ object StateSnapshotPass:
   val PortMemDrainSel:    String = "fame_mem_drain_sel"
   val PortMemDrainAddr:   String = "fame_mem_drain_addr"
   val PortMemDrainWord:   String = "fame_mem_drain_word"
+  val PortMemDrainWe:     String = "fame_mem_drain_we"
+  val PortMemDrainWdata:  String = "fame_mem_drain_wdata"
   val PortMemDrainData:   String = "fame_mem_drain_data"
 
   val DrainPortNames: Set[String] = Set(
@@ -556,6 +676,8 @@ object StateSnapshotPass:
     PortMemDrainSel,
     PortMemDrainAddr,
     PortMemDrainWord,
+    PortMemDrainWe,
+    PortMemDrainWdata,
     PortMemDrainData
   )
 

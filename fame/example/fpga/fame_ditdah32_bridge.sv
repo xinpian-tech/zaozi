@@ -34,19 +34,41 @@ module fame_ditdah32_bridge (
   //   [2] mem_drain_en
   //   [3] auto_drain_tel
   //   [4] pause_on_dram_tx  (FAME-1 host-bridge auto-pause whenever DitDah32 emits a DRAM request!)
-  reg        host_reset_sw;
-  reg        target_reset_val;
-  reg        mem_drain_en_r;
-  reg        auto_drain_tel_r;
-  reg        pause_on_dram_tx_r;
-  reg [31:0] step_rem;
-  reg [31:0] target_cycles;
-  reg [31:0] tel_total_beats;
+  reg        host_reset_sw      = 1'b0;
+  reg        target_reset_val   = 1'b0;
+  reg        mem_drain_en_r     = 1'b0;
+  reg        auto_drain_tel_r   = 1'b1;
+  reg        pause_on_dram_tx_r = 1'b1;
+  reg [31:0] step_rem           = 32'd0;
+  reg [31:0] target_cycles      = 32'd0;
+  reg [31:0] tel_total_beats    = 32'd0;
 
-  reg        mem_drain_sel_r;
-  reg [7:0]  mem_drain_addr_r;
-  reg        mem_drain_word_r;
+  reg        mem_drain_sel_r    = 1'b0;
+  reg [7:0]  mem_drain_addr_r   = 8'd0;
+  reg        mem_drain_word_r   = 1'b0;
+  reg        mem_drain_we_r     = 1'b0;
+  reg [63:0] mem_drain_wdata_r  = 64'd0;
   wire [63:0] mem_drain_data_w;
+
+  // SRL16E-based glitch-free 40 ns STARTUPE3.GSR pulse stretcher (SRL16E is immune to GSR!)
+  reg  [5:0] gsr_arm_cnt = 6'd0;
+  wire       gsr_shift_in = (gsr_arm_cnt >= 6'd1) && (gsr_arm_cnt <= 6'd4);
+  wire       fame_gsr_w;
+  wire       fame_startup_eos_w;
+
+  (* DONT_TOUCH = "TRUE" *)
+  SRL16E #(
+    .INIT(16'h0000)
+  ) u_gsr_stretch (
+    .Q   (fame_gsr_w),
+    .A0  (1'b1),
+    .A1  (1'b1),
+    .A2  (1'b1),
+    .A3  (1'b0),
+    .CE  (1'b1),
+    .CLK (clk),
+    .D   (gsr_shift_in)
+  );
 
   // ---------------------------------------------------------------------------
   // Syntheke Functional DRAM Bridge FIFOs (32-deep x 64-bit)
@@ -89,11 +111,11 @@ module fame_ditdah32_bridge (
   wire       tel_full  = (tel_cnt == 10'd512);
 
   // ---------------------------------------------------------------------------
-  // UltraScale+ ICAPE3 Burst Sequencer (128-deep WR FIFO, 512-deep RD FIFO)
+  // UltraScale+ ICAPE3 Burst Sequencer (512-deep WR FIFO for full WCFG frames, 512-deep RD FIFO)
   // ---------------------------------------------------------------------------
-  reg [31:0] icap_wr_mem [0:127];
-  reg [7:0]  icap_wr_wptr, icap_wr_rptr;
-  wire [7:0] icap_wr_cnt = icap_wr_wptr - icap_wr_rptr;
+  reg [31:0] icap_wr_mem [0:511];
+  reg [9:0]  icap_wr_wptr, icap_wr_rptr;
+  wire [9:0] icap_wr_cnt = icap_wr_wptr - icap_wr_rptr;
 
   reg [31:0] icap_rd_mem [0:511];
   reg [9:0]  icap_rd_wptr, icap_rd_rptr;
@@ -180,6 +202,8 @@ module fame_ditdah32_bridge (
     .fame_mem_drain_sel             (mem_drain_sel_r),
     .fame_mem_drain_addr            (mem_drain_addr_r),
     .fame_mem_drain_word            (mem_drain_word_r),
+    .fame_mem_drain_we              (mem_drain_we_r),
+    .fame_mem_drain_wdata           (mem_drain_wdata_r),
     .fame_mem_drain_data            (mem_drain_data_w),
     .fame_icap_csib                 (icap_csib_r),
     .fame_icap_i                    (icap_i_r),
@@ -187,7 +211,9 @@ module fame_ditdah32_bridge (
     .fame_icap_avail                (icap_avail_w),
     .fame_icap_o                    (icap_o_w),
     .fame_icap_prdone               (icap_prdone_w),
-    .fame_icap_prerror              (icap_prerror_w)
+    .fame_icap_prerror              (icap_prerror_w),
+    .fame_gsr                       (fame_gsr_w),
+    .fame_startup_eos               (fame_startup_eos_w)
   );
 
   // ---------------------------------------------------------------------------
@@ -235,8 +261,8 @@ module fame_ditdah32_bridge (
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      host_reset_sw      <= 1'b1;
-      target_reset_val   <= 1'b1;
+      host_reset_sw      <= 1'b0;
+      target_reset_val   <= 1'b0;
       mem_drain_en_r     <= 1'b0;
       auto_drain_tel_r   <= 1'b1;
       pause_on_dram_tx_r <= 1'b1;
@@ -246,6 +272,9 @@ module fame_ditdah32_bridge (
       mem_drain_sel_r    <= 1'b0;
       mem_drain_addr_r   <= 8'd0;
       mem_drain_word_r   <= 1'b0;
+      mem_drain_we_r     <= 1'b0;
+      mem_drain_wdata_r  <= 64'd0;
+      gsr_arm_cnt        <= 6'd0;
 
       dram_rx_wptr       <= 6'd0;
       dram_rx_rptr       <= 6'd0;
@@ -259,8 +288,8 @@ module fame_ditdah32_bridge (
       tel_wptr           <= 10'd0;
       tel_rptr           <= 10'd0;
 
-      icap_wr_wptr       <= 8'd0;
-      icap_wr_rptr       <= 8'd0;
+      icap_wr_wptr       <= 10'd0;
+      icap_wr_rptr       <= 10'd0;
       icap_rd_wptr       <= 10'd0;
       icap_rd_rptr       <= 10'd0;
       icap_state         <= ICAP_IDLE;
@@ -283,6 +312,11 @@ module fame_ditdah32_bridge (
       s_axil_rdata       <= 32'd0;
       s_axil_rresp       <= 2'b00;
     end else begin
+      // Auto-clear single-cycle Freeze-Mode memory write pulse & advance GSR pulse arm counter
+      mem_drain_we_r <= 1'b0;
+      if (gsr_arm_cnt != 6'd0) begin
+        gsr_arm_cnt <= gsr_arm_cnt - 6'd1;
+      end
       // 1. FAME-1 Target Stepper & Syntheke Bridge / Telemetry Capture
       if (target_fire) begin
         step_rem      <= step_rem - 32'd1;
@@ -326,11 +360,11 @@ module fame_ditdah32_bridge (
           else                      icap_gap_cnt <= icap_gap_cnt - 3'd1;
         end
         ICAP_WR_RUN: begin
-          if (icap_wr_cnt != 8'd0) begin
+          if (icap_wr_cnt != 10'd0) begin
             icap_csib_r  <= 1'b0;
             icap_rdwrb_r <= 1'b0;
-            icap_i_r     <= icap_wr_mem[icap_wr_rptr[6:0]];
-            icap_wr_rptr <= icap_wr_rptr + 8'd1;
+            icap_i_r     <= icap_wr_mem[icap_wr_rptr[8:0]];
+            icap_wr_rptr <= icap_wr_rptr + 10'd1;
           end else begin
             icap_csib_r  <= 1'b1;
             icap_gap_cnt <= 3'd3;
@@ -422,6 +456,7 @@ module fame_ditdah32_bridge (
             end
           end
           8'h10: step_rem <= w_data_lat;
+          8'h14: target_cycles <= w_data_lat;
           8'h20: dram_rx_lo_staging <= w_data_lat;
           8'h24: begin
             if (!dram_rx_full) begin
@@ -435,13 +470,16 @@ module fame_ditdah32_bridge (
               uart_rx_wptr                   <= uart_rx_wptr + 7'd1;
             end
           end
-          8'h50: mem_drain_sel_r  <= w_data_lat[0];
-          8'h54: mem_drain_addr_r <= w_data_lat[7:0];
-          8'h58: mem_drain_word_r <= w_data_lat[0];
+          8'h50: mem_drain_sel_r        <= w_data_lat[0];
+          8'h54: mem_drain_addr_r       <= w_data_lat[7:0];
+          8'h58: mem_drain_word_r       <= w_data_lat[0];
+          8'h64: mem_drain_wdata_r[31:0]  <= w_data_lat;
+          8'h68: mem_drain_wdata_r[63:32] <= w_data_lat;
+          8'h6C: mem_drain_we_r         <= mem_drain_en_r;
           8'h80: begin
-            if (icap_wr_cnt < 8'd128) begin
-              icap_wr_mem[icap_wr_wptr[6:0]] <= w_data_lat;
-              icap_wr_wptr                   <= icap_wr_wptr + 8'd1;
+            if (icap_wr_cnt < 10'd512) begin
+              icap_wr_mem[icap_wr_wptr[8:0]] <= w_data_lat;
+              icap_wr_wptr                   <= icap_wr_wptr + 10'd1;
             end
           end
           8'h84: begin
@@ -459,10 +497,16 @@ module fame_ditdah32_bridge (
           end
           8'h94: begin
             if (icap_state == ICAP_IDLE) begin
-              icap_wr_wptr <= 8'd0;
-              icap_wr_rptr <= 8'd0;
+              icap_wr_wptr <= 10'd0;
+              icap_wr_rptr <= 10'd0;
               icap_rd_wptr <= 10'd0;
               icap_rd_rptr <= 10'd0;
+            end
+          end
+          8'h98: begin
+            // Safety-keyed (0x5A0065A1) 40 ns glitch-free SRL16E -> STARTUPE3.GSR snapshot restore pulse!
+            if (w_data_lat == 32'h5A00_65A1 && step_rem == 32'd0 && icap_state == ICAP_IDLE) begin
+              gsr_arm_cnt <= 6'd36;
             end
           end
           default: ;
@@ -480,7 +524,8 @@ module fame_ditdah32_bridge (
         case (s_axil_araddr[7:0])
           8'h00: s_axil_rdata <= 32'hFA4E_3201;
           8'h04: s_axil_rdata <= {
-            22'd0,
+            21'd0,
+            fame_startup_eos_w,
             dram_pause,
             pcie_lnk_up,
             tel_empty,
@@ -522,7 +567,7 @@ module fame_ditdah32_bridge (
             s_axil_rdata <= icap_rd_mem[icap_rd_rptr[8:0]];
             if (icap_rd_cnt != 10'd0) icap_rd_rptr <= icap_rd_rptr + 10'd1;
           end
-          8'h90: s_axil_rdata <= {6'd0, icap_rd_cnt, icap_wr_cnt, 4'd0, icap_busy, icap_prerror_w, icap_prdone_w, icap_avail_w};
+          8'h90: s_axil_rdata <= {6'd0, icap_rd_cnt, icap_wr_cnt[9:2], 4'd0, icap_busy, icap_prerror_w, icap_prdone_w, icap_avail_w};
           default: s_axil_rdata <= 32'hDEAD_BEEF;
         endcase
       end else if (s_axil_rvalid && s_axil_rready) begin

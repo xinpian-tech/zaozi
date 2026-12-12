@@ -22,17 +22,17 @@ set_property PACKAGE_PIN AP11 [get_ports {pcie_refclk_clk_p}]
 create_clock -period 10.000 -name pcie_refclk [get_ports pcie_refclk_clk_p]
 set_false_path -to [get_cells -quiet lnk_up_sync_r_reg[0]]
 
-# Pin Zaozi FAME-1 Target Island (DitDah32 SoC) + ICAPE3 to Master SLR1 (keep BUFG/BUFGCE in SLR2 next to J28/J29)
+# Pin Zaozi FAME-1 Target Island (DitDah32 SoC) + ICAPE3 + STARTUPE3 to Master SLR1 (keep BUFG/BUFGCE in SLR2 next to J28/J29)
 create_pblock pblock_fame_slr1
-add_cells_to_pblock [get_pblocks pblock_fame_slr1] [get_cells {u_bridge/u_fame_wrap/target u_bridge/u_fame_wrap/fame_icap}]
+add_cells_to_pblock [get_pblocks pblock_fame_slr1] [get_cells {u_bridge/u_fame_wrap/target u_bridge/u_fame_wrap/fame_icap u_bridge/u_fame_wrap/fame_startup}]
 resize_pblock [get_pblocks pblock_fame_slr1] -add {SLR1}
 
 # Zoomie Zero-PPA-Overhead Isolation: preserve ONLY the outer FAME-1 target island boundary
 # (zero DONT_TOUCH on internal FFs/LUTs — Vivado applies full unconstrained optimization inside `target`!)
 set_property KEEP_HIERARCHY true [get_cells u_bridge/u_fame_wrap/target]
 
-# Align host_clk BUFG and FAME-1 target BUFGCEs for clean 0-cycle synchronous handoff
-set_property CLOCK_DELAY_GROUP fame1_sync_grp [get_nets -of [get_pins {u_sysclk_bufg/O u_bridge/u_fame_wrap/clock_buffer/O u_bridge/u_fame_wrap/fame_mem_drain_clk_buffer/O}]]
+# Align host_clk BUFG and FAME-1 target BUFGCTRL/BUFGCEs for clean 0-cycle synchronous handoff
+set_property CLOCK_DELAY_GROUP fame1_sync_grp [get_nets -of [get_pins -quiet {u_sysclk_bufg/O u_bridge/u_fame_wrap/clock_buffer/u_bufgctrl/O u_bridge/u_fame_wrap/clock_buffer/O u_bridge/u_fame_wrap/fame_mem_drain_clk_buffer/O}]]
 
 # UltraScale+ ICAPE3 Readback Capture & Logic Allocation (.ll) settings (UG570 / Vivado 2026.2)
 set_property BITSTREAM.READBACK.ICAP_SELECT TOP [current_design]

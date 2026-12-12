@@ -235,6 +235,7 @@ object Main:
         if platform == TargetPlatform.Simulation then
           os.write.over(outDir / "AbstractClockGate.sv", Fame1TransformPass.abstractClockGateVerilog)
           os.write.over(outDir / "AbstractIcapStub.sv", Fame1TransformPass.abstractIcapStubVerilog)
+          os.write.over(outDir / "AbstractStartupStub.sv", Fame1TransformPass.abstractStartupStubVerilog)
 
         println(s"EMIT_OK ($platform): topName=${res.om.topName} dutName=${res.om.dutName}")
         println(

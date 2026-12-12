@@ -259,8 +259,9 @@ final class Fame1TransformPass(
       parameters = Seq(("CE_TYPE", "SYNC"))
     )
 
-    val u32Type   = 32.getUInt
-    val icapPorts = Seq(
+    val u32Type      = 32.getUInt
+    val u4Type       = 4.getUInt
+    val icapPorts    = Seq(
       ("CLK", clkType, FirrtlDirection.In),
       ("CSIB", u1Type, FirrtlDirection.In),
       ("I", u32Type, FirrtlDirection.In),
@@ -270,9 +271,93 @@ final class Fame1TransformPass(
       ("PRDONE", u1Type, FirrtlDirection.Out),
       ("PRERROR", u1Type, FirrtlDirection.Out)
     )
+    val startupPorts = Seq(
+      ("GSR", u1Type, FirrtlDirection.In),
+      ("GTS", u1Type, FirrtlDirection.In),
+      ("KEYCLEARB", u1Type, FirrtlDirection.In),
+      ("PACK", u1Type, FirrtlDirection.In),
+      ("USRCCLKO", u1Type, FirrtlDirection.In),
+      ("USRCCLKTS", u1Type, FirrtlDirection.In),
+      ("USRDONEO", u1Type, FirrtlDirection.In),
+      ("USRDONETS", u1Type, FirrtlDirection.In),
+      ("DO", u4Type, FirrtlDirection.In),
+      ("DTS", u4Type, FirrtlDirection.In),
+      ("FCSBO", u1Type, FirrtlDirection.In),
+      ("FCSBTS", u1Type, FirrtlDirection.In),
+      ("CFGCLK", u1Type, FirrtlDirection.Out),
+      ("CFGMCLK", u1Type, FirrtlDirection.Out),
+      ("EOS", u1Type, FirrtlDirection.Out),
+      ("PREQ", u1Type, FirrtlDirection.Out),
+      ("DI", u4Type, FirrtlDirection.Out)
+    )
     if enableIcap then
       FirrtlIrUtils.ensureExtModule(circuit, AbstractIcapStubName, AbstractIcapStubName, icapPorts)
       FirrtlIrUtils.ensureExtModule(circuit, XilinxIcape3Name, XilinxIcape3Name, icapPorts)
+      FirrtlIrUtils.ensureExtModule(circuit, AbstractStartupStubName, AbstractStartupStubName, startupPorts)
+      FirrtlIrUtils.ensureExtModule(circuit, XilinxStartupe3Name, XilinxStartupe3Name, startupPorts)
+      // On UltraScale+ silicon, `BUFGCE(CE_TYPE="SYNC")` passes 1 spurious clock edge on user `STARTUPE3.GSR`
+      // deassertion because its internal CE latch resets to enabled. Use `BUFGCTRL(INIT_OUT=0, PRESELECT_I0="FALSE")`
+      // as the target clock gate whenever snapshot GSR restore is enabled so target FFs stay 100% frozen across GSR.
+      val bufgctrlPorts = Seq(
+        ("I0", clkType, FirrtlDirection.In),
+        ("I1", u1Type, FirrtlDirection.In),
+        ("CE0", u1Type, FirrtlDirection.In),
+        ("CE1", u1Type, FirrtlDirection.In),
+        ("S0", u1Type, FirrtlDirection.In),
+        ("S1", u1Type, FirrtlDirection.In),
+        ("IGNORE0", u1Type, FirrtlDirection.In),
+        ("IGNORE1", u1Type, FirrtlDirection.In),
+        ("O", clkType, FirrtlDirection.Out)
+      )
+      FirrtlIrUtils.ensureExtModule(
+        circuit = circuit,
+        symName = XilinxBufgctrlName,
+        defName = XilinxBufgctrlName,
+        ports = bufgctrlPorts,
+        parameters = Seq(
+          ("INIT_OUT", BigInt(0)),
+          ("PRESELECT_I0", "FALSE"),
+          ("PRESELECT_I1", "FALSE")
+        )
+      )
+      if !FirrtlIrUtils.allModules(circuit).exists(m => FirrtlIrUtils.moduleName(m) == XilinxBufgctrlGateName) then
+        val bfApiLocal = summon[FirrtlBundleFieldApi]
+        val gateMod    = summon[ModuleApi].op(
+          name = XilinxBufgctrlGateName,
+          location = loc,
+          firrtlConvention = FirrtlConvention.Scalarized,
+          interface = Seq(
+            (bfApiLocal.createFirrtlBundleField("I", isFlip = true, clkType), loc),
+            (bfApiLocal.createFirrtlBundleField("CE", isFlip = true, u1Type), loc),
+            (bfApiLocal.createFirrtlBundleField("O", isFlip = false, clkType), loc)
+          ),
+          layers = Seq.empty
+        )
+        circuit.getFirstRegion.getFirstBlock.appendOwnedOperation(gateMod.operation)
+        val gBody      = gateMod.block
+        val gZero      = FirrtlIrUtils.emitConstUInt(gBody, 1, 0, loc)
+        val gOne       = FirrtlIrUtils.emitConstUInt(gBody, 1, 1, loc)
+        val ctrlFields = bufgctrlPorts.map { case (n, tpe, dir) =>
+          bfApiLocal.createFirrtlBundleField(n, isFlip = dir == FirrtlDirection.In, tpe)
+        }
+        val ctrlInst   = summon[InstanceApi].op(
+          moduleName = XilinxBufgctrlName,
+          instanceName = "u_bufgctrl",
+          nameKind = FirrtlNameKind.Interesting,
+          location = loc,
+          interface = ctrlFields,
+          layers = Seq.empty
+        )
+        gBody.appendOwnedOperation(ctrlInst.operation)
+        FirrtlIrUtils.emitConnect(gBody, ctrlInst.operation.getResult(0), gBody.getArgument(0), loc) // I0 = I
+        FirrtlIrUtils.emitConnect(gBody, ctrlInst.operation.getResult(1), gZero, loc)                // I1 = 0
+        FirrtlIrUtils.emitConnect(gBody, ctrlInst.operation.getResult(2), gBody.getArgument(1), loc) // CE0 = CE
+        FirrtlIrUtils.emitConnect(gBody, ctrlInst.operation.getResult(3), gZero, loc)                // CE1 = 0
+        FirrtlIrUtils.emitConnect(gBody, ctrlInst.operation.getResult(4), gOne, loc)                 // S0 = 1
+        FirrtlIrUtils.emitConnect(gBody, ctrlInst.operation.getResult(5), gZero, loc)                // S1 = 0
+        FirrtlIrUtils.emitConnect(gBody, ctrlInst.operation.getResult(6), gZero, loc)                // IGNORE0 = 0
+        FirrtlIrUtils.emitConnect(gBody, ctrlInst.operation.getResult(7), gOne, loc)                 // IGNORE1 = 1
+        FirrtlIrUtils.emitConnect(gBody, gBody.getArgument(2), ctrlInst.operation.getResult(8), loc) // O = O
 
     // 4. Rename Target Island top module to `<Top>_fame1_target`
     val origLayersAttr = origTop.getInherentAttributeByName("layers")
@@ -314,13 +399,15 @@ final class Fame1TransformPass(
       for p <- oc.ports do
         wrapFields += ((bfApi.createFirrtlBundleField(payloadPortName(oc, p), isFlip = false, p.tpe), loc))
 
-    // Optional Host-domain Freeze-Mode Memory Drain ports (when StateSnapshotPass instrumented firrtl.mem)
+    // Optional Host-domain Freeze-Mode Bidirectional Memory Drain/Restore ports
     if hasMemDrain then
       for pName <- Seq(
                      StateSnapshotPass.PortMemDrainEn,
                      StateSnapshotPass.PortMemDrainSel,
                      StateSnapshotPass.PortMemDrainAddr,
                      StateSnapshotPass.PortMemDrainWord,
+                     StateSnapshotPass.PortMemDrainWe,
+                     StateSnapshotPass.PortMemDrainWdata,
                      StateSnapshotPass.PortMemDrainData
                    )
       do
@@ -331,7 +418,7 @@ final class Fame1TransformPass(
           ))
         }
 
-    // Optional Host-domain ICAPE3 Readback ports (when enableIcapBridge = true)
+    // Optional Host-domain ICAPE3 Readback/Writeback + STARTUPE3 GSR Snapshot Restore ports
     if enableIcap then
       wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_csib", isFlip = true, u1Type), loc))
       wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_i", isFlip = true, u32Type), loc))
@@ -340,6 +427,8 @@ final class Fame1TransformPass(
       wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_o", isFlip = false, u32Type), loc))
       wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_prdone", isFlip = false, u1Type), loc))
       wrapFields += ((bfApi.createFirrtlBundleField("fame_icap_prerror", isFlip = false, u1Type), loc))
+      wrapFields += ((bfApi.createFirrtlBundleField("fame_gsr", isFlip = true, u1Type), loc))
+      wrapFields += ((bfApi.createFirrtlBundleField("fame_startup_eos", isFlip = false, u1Type), loc))
 
     val wrapMod = summon[ModuleApi].op(
       name = topName,
@@ -405,13 +494,14 @@ final class Fame1TransformPass(
       val nextEn = FirrtlIrUtils.emitMux(body, finishing, tokBit, enReg, loc)
       FirrtlIrUtils.emitConnect(body, enReg, nextEn, loc)
 
-      val cgInstName = ns.newName(s"${cp.name}_buffer")
-      val cgInst     = FirrtlIrUtils.emitInstanceChoice(
+      val fpgaClkGateMod = if enableIcap then XilinxBufgctrlGateName else XilinxBufgceName
+      val cgInstName     = ns.newName(s"${cp.name}_buffer")
+      val cgInst         = FirrtlIrUtils.emitInstanceChoice(
         block = body,
         instanceName = cgInstName,
         optionName = PlatformOptionName,
         defaultModule = AbstractClockGateName,
-        caseTargets = Seq(CaseXilinxFpga -> XilinxBufgceName, CaseSimulation -> AbstractClockGateName),
+        caseTargets = Seq(CaseXilinxFpga -> fpgaClkGateMod, CaseSimulation -> AbstractClockGateName),
         ports = cgPorts,
         loc = loc
       )
@@ -583,6 +673,8 @@ final class Fame1TransformPass(
                      StateSnapshotPass.PortMemDrainSel,
                      StateSnapshotPass.PortMemDrainAddr,
                      StateSnapshotPass.PortMemDrainWord,
+                     StateSnapshotPass.PortMemDrainWe,
+                     StateSnapshotPass.PortMemDrainWdata,
                      StateSnapshotPass.PortMemDrainData
                    )
       do
@@ -602,7 +694,7 @@ final class Fame1TransformPass(
         portsJson = write(drainChPorts.toVector)
       )
 
-    // 10c. Instantiate optional UltraScale+ `ICAPE3` / `AbstractIcapStub` via CIRCT `firrtl.instance_choice`
+    // 10c. Instantiate optional UltraScale+ `ICAPE3` + `STARTUPE3` (`GSR` snapshot restore) via `firrtl.instance_choice`
     if enableIcap then
       val icapInst = FirrtlIrUtils.emitInstanceChoice(
         block = body,
@@ -622,6 +714,31 @@ final class Fame1TransformPass(
       FirrtlIrUtils.emitConnect(body, portVal("fame_icap_prdone"), icapInst.getResult(6), loc)
       FirrtlIrUtils.emitConnect(body, portVal("fame_icap_prerror"), icapInst.getResult(7), loc)
 
+      val startupInst = FirrtlIrUtils.emitInstanceChoice(
+        block = body,
+        instanceName = ns.newName("fame_startup"),
+        optionName = PlatformOptionName,
+        defaultModule = AbstractStartupStubName,
+        caseTargets = Seq(CaseXilinxFpga -> XilinxStartupe3Name, CaseSimulation -> AbstractStartupStubName),
+        ports = startupPorts,
+        loc = loc
+      )
+      val zero4       = FirrtlIrUtils.emitConstUInt(body, 4, 0, loc)
+      val ones4       = FirrtlIrUtils.emitConstUInt(body, 4, 0xf, loc)
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(0), portVal("fame_gsr"), loc)          // GSR
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(1), zero1, loc)                        // GTS = 0 (IOs active)
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(2), one1, loc)                         // KEYCLEARB = 1
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(3), zero1, loc)                        // PACK = 0
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(4), zero1, loc)                        // USRCCLKO = 0
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(5), one1, loc)                         // USRCCLKTS = 1
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(6), one1, loc)                         // USRDONEO = 1
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(7), one1, loc)                         // USRDONETS = 1
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(8), zero4, loc)                        // DO = 4'h0
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(9), ones4, loc)                        // DTS = 4'hF
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(10), one1, loc)                        // FCSBO = 1
+      FirrtlIrUtils.emitConnect(body, startupInst.getResult(11), one1, loc)                        // FCSBTS = 1
+      FirrtlIrUtils.emitConnect(body, portVal("fame_startup_eos"), startupInst.getResult(14), loc) // EOS
+
       newChannels += FameChannelRecord(
         name = "fame_icap",
         direction = "Bidirectional",
@@ -635,7 +752,9 @@ final class Fame1TransformPass(
             "fame_icap_avail",
             "fame_icap_o",
             "fame_icap_prdone",
-            "fame_icap_prerror"
+            "fame_icap_prerror",
+            "fame_gsr",
+            "fame_startup_eos"
           )
         )
       )
@@ -674,13 +793,17 @@ final class Fame1TransformPass(
 end Fame1TransformPass
 
 object Fame1TransformPass:
-  val PlatformOptionName:    String = "FamePlatform"
-  val CaseXilinxFpga:        String = "XilinxFpga"
-  val CaseSimulation:        String = "Simulation"
-  val AbstractClockGateName: String = "AbstractClockGate"
-  val XilinxBufgceName:      String = "BUFGCE"
-  val AbstractIcapStubName:  String = "AbstractIcapStub"
-  val XilinxIcape3Name:      String = "ICAPE3"
+  val PlatformOptionName:      String = "FamePlatform"
+  val CaseXilinxFpga:          String = "XilinxFpga"
+  val CaseSimulation:          String = "Simulation"
+  val AbstractClockGateName:   String = "AbstractClockGate"
+  val XilinxBufgceName:        String = "BUFGCE"
+  val XilinxBufgctrlName:      String = "BUFGCTRL"
+  val XilinxBufgctrlGateName:  String = "FameXilinxBufgctrlGate"
+  val AbstractIcapStubName:    String = "AbstractIcapStub"
+  val XilinxIcape3Name:        String = "ICAPE3"
+  val AbstractStartupStubName: String = "AbstractStartupStub"
+  val XilinxStartupe3Name:     String = "STARTUPE3"
 
   /** Behavioral RTL simulation model for `AbstractClockGate` (`@Simulation` case of `@FamePlatform`). */
   val abstractClockGateVerilog: String =
@@ -720,6 +843,39 @@ object Fame1TransformPass:
       |  assign O       = 32'h0000_0000;
       |  assign PRDONE  = 1'b1;
       |  assign PRERROR = 1'b0;
+      |endmodule
+      |`endif
+      |""".stripMargin
+
+  /** Behavioral RTL simulation stub for `AbstractStartupStub` (`@Simulation` case of `@FamePlatform`). */
+  val abstractStartupStubVerilog: String =
+    """// SPDX-License-Identifier: Apache-2.0
+      |`ifndef ABSTRACTSTARTUPSTUB
+      |`define ABSTRACTSTARTUPSTUB
+      |module AbstractStartupStub (
+      |  input  wire       GSR,
+      |  input  wire       GTS,
+      |  input  wire       KEYCLEARB,
+      |  input  wire       PACK,
+      |  input  wire       USRCCLKO,
+      |  input  wire       USRCCLKTS,
+      |  input  wire       USRDONEO,
+      |  input  wire       USRDONETS,
+      |  input  wire [3:0] DO,
+      |  input  wire [3:0] DTS,
+      |  input  wire       FCSBO,
+      |  input  wire       FCSBTS,
+      |  output wire       CFGCLK,
+      |  output wire       CFGMCLK,
+      |  output wire       EOS,
+      |  output wire       PREQ,
+      |  output wire [3:0] DI
+      |);
+      |  assign CFGCLK  = 1'b0;
+      |  assign CFGMCLK = 1'b0;
+      |  assign EOS     = 1'b1;
+      |  assign PREQ    = 1'b0;
+      |  assign DI      = 4'h0;
       |endmodule
       |`endif
       |""".stripMargin

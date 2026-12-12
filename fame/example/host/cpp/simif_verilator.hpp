@@ -33,9 +33,12 @@ public:
     top_->fame_mem_drain_sel = 0;
     top_->fame_mem_drain_addr = 0;
     top_->fame_mem_drain_word = 0;
+    top_->fame_mem_drain_we = 0;
+    top_->fame_mem_drain_wdata = 0;
     top_->fame_icap_csib = 1;
     top_->fame_icap_i = 0;
     top_->fame_icap_rdwrb = 0;
+    top_->fame_gsr = 0;
     top_->eval();
   }
 
@@ -106,10 +109,23 @@ public:
     top_->fame_mem_drain_sel  = mem_sel & 1U;
     top_->fame_mem_drain_addr = addr & 0xFFU;
     top_->fame_mem_drain_word = word_idx & 1U;
+    top_->fame_mem_drain_we   = 0;
     top_->eval();
     // Synchronous firrtl.mem (readLatency=1): 1 host_clk tick on fame_mem_drain_clk_buffer registers R0_addr -> R0_data
     tick_host();
     return top_->fame_mem_drain_data;
+  }
+
+  void write_mem_drain_word(uint32_t mem_sel, uint32_t addr, uint32_t word_idx, uint64_t wdata) override {
+    top_->fame_mem_drain_sel   = mem_sel & 1U;
+    top_->fame_mem_drain_addr  = addr & 0xFFU;
+    top_->fame_mem_drain_word  = word_idx & 1U;
+    top_->fame_mem_drain_wdata = wdata;
+    top_->fame_mem_drain_we    = 1;
+    top_->eval();
+    tick_host();
+    top_->fame_mem_drain_we = 0;
+    top_->eval();
   }
 
 private:

@@ -397,4 +397,143 @@ object ZoomieAlignSpec extends TestSuite:
       assert(rtlMap.lecProvenOutputs == 4)
       assert(rtlMap.lecProvenStates == 4)
       assert(rtlMap.mappings.forall(_.isInstanceOf[RtlBitMapping.Direct]))
+
+    test(
+      "5. IcapFramePatcher + FameCheckpoint: bit-exact ZINI patching (ZSRVAL untouched), WCFG stream & Sim-to-FPGA encode"
+    ):
+      val far         = SlrFrameAddr(slr = 1, frameAddr = 0x0009330cL)
+      val b0          =
+        ZoomieCellBinding("dut/r0_reg", "FDRE", "SLICE_X159Y410", "SLICEL.DFF2", 1, far.frameAddr, 78 * 32 + 22, false)
+      val b1          =
+        ZoomieCellBinding("dut/r1_reg", "FDSE", "SLICE_X159Y408", "SLICEL.AFF2", 1, far.frameAddr, 75 * 32 + 14, false)
+      val plan        = ZoomiePlan(
+        farFrames = Vector(far),
+        ffBindings = Vector(b0, b1),
+        ramCells = Vector.empty,
+        totalFfCells = 2,
+        matchedFfCells = 2,
+        missingFfCells = Vector.empty
+      )
+      // Static minor-12 frame: r0 (FDRE) has ZSRVAL(b23)=1 & ZINI(b22)=1; r1 (FDSE) has ZSRVAL=0 & ZINI(b14)=0
+      val staticWords = Array.fill(IcapFrameDecoder.UltraScalePlusFrameWords)(0)
+      staticWords(78) = (1 << 23) | (1 << 22) | 0x000000a5 // keep unrelated routing/ZSRVAL bits!
+      staticWords(75) = 0x12340000
+
+      // Restore target: r0 -> Q=1 (ZINI=0), r1 -> Q=0 (ZINI=1)
+      val ckpt     = FameCheckpoint(
+        topModule = "TestTop",
+        targetCycle = 500L,
+        deviceIdcode = 0x04b51093L,
+        physicalCells = Map("dut/r0_reg" -> 1, "dut/r1_reg" -> 0),
+        memories = Map(0 -> Vector("0x00000000cafebabe", "0x000000001337c0de"))
+      )
+      val bundle   = IcapFramePatcher.buildRestoreBundle(plan, ckpt, Map(far -> staticWords))
+      assert(bundle.totalFfRestored == 2)
+      assert(bundle.frames.size == 1)
+      val frPkt    = bundle.frames.head
+      val w78      = java.lang.Integer.parseUnsignedInt(frPkt.frameWordsHex(78).stripPrefix("0x"), 16)
+      val w75      = java.lang.Integer.parseUnsignedInt(frPkt.frameWordsHex(75).stripPrefix("0x"), 16)
+      // r0 ZINI(b22) cleared to 0, ZSRVAL(b23) & 0x000000a5 preserved untouched!
+      assert(w78 == ((1 << 23) | 0x000000a5))
+      // r1 ZINI(b14) set to 1, 0x12340000 preserved untouched!
+      assert(w75 == (0x12340000 | (1 << 14)))
+      // WCFG packet structure: contains IDCODE, FAR, WCFG, Type2 186 words, and DESYNC
+      val wcfgInts = frPkt.wcfgWordsHex.map(s => java.lang.Integer.parseUnsignedInt(s.stripPrefix("0x"), 16))
+      assert(wcfgInts.contains(0x04b51093))
+      assert(wcfgInts.contains(0x0009330c))
+      assert(wcfgInts.contains(IcapFramePatcher.Type2WriteBase | 186))
+      assert(wcfgInts.contains(IcapFramePatcher.CmdDesync))
+
+      // Verify Sim-to-FPGA forward encoding for Direct, Inverted, replicas, and one-hot FSM BoolDecode
+      val fakeMap = ZoomieRtlMap(
+        rtlModule = "R",
+        fpgaModule = "F",
+        rtlStateNames = Vector("a[0]", "b[0]", "st[0]", "st[1]"),
+        fpgaStateNames = Vector("a_reg", "a_reg_rep", "b_reg_inv", "oh[0]", "oh[1]", "oh[2]"),
+        sharedInputs = Vector.empty,
+        sharedOutputs = Vector.empty,
+        mappings = Vector(
+          RtlBitMapping.Direct(0, "a_reg", Vector("a_reg_rep")),
+          RtlBitMapping.Inverted(2, "b_reg_inv"),
+          RtlBitMapping.BoolDecode(
+            Vector(3, 4, 5),
+            Vector("oh[0]", "oh[1]", "oh[2]"),
+            Vector(2)
+          ), // st[0]=1 iff oh==010 (code 2)
+          RtlBitMapping
+            .BoolDecode(Vector(3, 4, 5), Vector("oh[0]", "oh[1]", "oh[2]"), Vector(4)) // st[1]=1 iff oh==100 (code 4)
+        ),
+        retimingIslands = Vector.empty,
+        cegarIterations = 1,
+        lecProvenOutputs = 0,
+        lecTotalOutputs = 0,
+        lecProvenStates = 4,
+        deadStates = 0,
+        retimedStates = 0
+      )
+      // Encode RTL state: a=1, b=1, st=2 (st[0]=0, st[1]=1 -> oh=100)
+      val phys    = IcapFramePatcher.encodeRtlToPhysicalCells(fakeMap, Array(true, true, false, true))
+      assert(phys("a_reg") == 1 && phys("a_reg_rep") == 1)
+      assert(phys("b_reg_inv") == 0)
+      assert(phys("oh[0]") == 0 && phys("oh[1]") == 0 && phys("oh[2]") == 1)
+
+    test("6. Sim-to-FPGA Hot-Switch: Z3 k-cycle BMC forward encoder solves true retimed FPGA island from RTL state"):
+      // Reuse the exact Leiserson-Saxe retiming circuit (pre-opt RTL has 2 FFs `r0,r1`; retimed FPGA has 1 FF `q_ret`)
+      val rDag  = new BoolDagBuilder
+      val rInA  = rDag.input(0)
+      val rInB  = rDag.input(1)
+      val rR0   = rDag.state(0)
+      val rR1   = rDag.state(1)
+      val rtlTs = BooleanTransitionSystem(
+        name = "RetimedRtl",
+        inputs = Vector("a[0]", "b[0]"),
+        outputs = Vector("y[0]" -> rDag.xor(rR0, rR1)),
+        states = Vector(
+          TsBitSignal("r0[0]", "top", "r0", 0),
+          TsBitSignal("r1[0]", "top", "r1", 0)
+        ),
+        nextStates = Vector(rInA, rInB),
+        nodes = rDag.result
+      )
+
+      val fDag   = new BoolDagBuilder
+      val fInA   = fDag.input(0)
+      val fInB   = fDag.input(1)
+      val fQRet  = fDag.state(0)
+      val fpgaTs = BooleanTransitionSystem(
+        name = "RetimedFpga",
+        inputs = Vector("a[0]", "b[0]"),
+        outputs = Vector("y[0]" -> fQRet),
+        states = Vector(TsBitSignal("q_ret_reg", "top", "q_ret_reg", 0)),
+        nextStates = Vector(fDag.xor(fInA, fInB)),
+        nodes = fDag.result
+      )
+
+      val rtlMap = ZoomieRtlAligner.align(rtlTs, fpgaTs)
+      assert(rtlMap.retimingIslands.nonEmpty)
+
+      // Suppose software RTL simulation is paused at T0 with (r0=true, r1=false) -> expected q_ret_reg = (1^0) = 1!
+      val rtlAtT0       = Array(true, false)
+      val lookahead     = Vector(Array(false, true), Array(true, true), Array(false, false), Array(true, false))
+      val (physMap, ok) = IcapFramePatcher.encodeSimToFpga(
+        rtlTs = rtlTs,
+        fpgaTs = fpgaTs,
+        rtlMap = rtlMap,
+        rtlBits = rtlAtT0,
+        lookaheadInputs = lookahead
+      )
+      assert(ok)
+      assert(physMap("q_ret_reg") == 1)
+
+      // Prove 4-cycle output equivalence after hot-switching from RTL simulator -> retimed FPGA!
+      val rtlSim  = new BitSimEvaluator(rtlTs)
+      val fpgaSim = new BitSimEvaluator(fpgaTs)
+      var rSt     = rtlAtT0.clone()
+      var fSt     = Array(physMap("q_ret_reg") != 0)
+      for cyc <- lookahead.indices do
+        val (rNext, rOut) = rtlSim.stepSingle(lookahead(cyc), rSt)
+        val (fNext, fOut) = fpgaSim.stepSingle(lookahead(cyc), fSt)
+        assert(rOut(0) == fOut(0))
+        rSt = rNext
+        fSt = fNext
 end ZoomieAlignSpec

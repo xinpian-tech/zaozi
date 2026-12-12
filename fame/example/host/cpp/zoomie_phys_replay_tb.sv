@@ -49,6 +49,8 @@ module zoomie_phys_replay_tb (
     .fame_mem_drain_sel                (fame_mem_drain_sel),
     .fame_mem_drain_addr               (fame_mem_drain_addr),
     .fame_mem_drain_word               (fame_mem_drain_word),
+    .fame_mem_drain_we                 (1'b0),
+    .fame_mem_drain_wdata              (64'd0),
     .fame_mem_drain_data               (fame_mem_drain_data),
     .target_reset_val_repN_alias       (reset),
     .mem_drain_en_r_repN_alias         (fame_mem_drain_en),

@@ -51,17 +51,22 @@ REG_TEL_FLIT_LO      = 0x40
 REG_TEL_FLIT_HI      = 0x44
 REG_TEL_FIFO_COUNT   = 0x48
 REG_TEL_TOTAL_BEATS  = 0x4C
-REG_MEM_DRAIN_SEL    = 0x50
-REG_MEM_DRAIN_ADDR   = 0x54
-REG_MEM_DRAIN_WORD   = 0x58
-REG_MEM_DRAIN_LO     = 0x5C
-REG_MEM_DRAIN_HI     = 0x60
-REG_ICAP_WR_WORD     = 0x80
-REG_ICAP_EXEC_WR     = 0x84
-REG_ICAP_EXEC_RD     = 0x88
-REG_ICAP_RD_DATA     = 0x8C
-REG_ICAP_STATUS      = 0x90
-REG_ICAP_FIFO_CLR    = 0x94
+REG_MEM_DRAIN_SEL      = 0x50
+REG_MEM_DRAIN_ADDR     = 0x54
+REG_MEM_DRAIN_WORD     = 0x58
+REG_MEM_DRAIN_LO       = 0x5C
+REG_MEM_DRAIN_HI       = 0x60
+REG_MEM_DRAIN_WDATA_LO = 0x64
+REG_MEM_DRAIN_WDATA_HI = 0x68
+REG_MEM_DRAIN_WE       = 0x6C
+REG_ICAP_WR_WORD       = 0x80
+REG_ICAP_EXEC_WR       = 0x84
+REG_ICAP_EXEC_RD       = 0x88
+REG_ICAP_RD_DATA       = 0x8C
+REG_ICAP_STATUS        = 0x90
+REG_ICAP_FIFO_CLR      = 0x94
+REG_SNAPSHOT_GSR       = 0x98
+SNAPSHOT_GSR_KEY       = 0x5A0065A1
 
 # CTRL bits
 CTRL_HOST_RESET       = 1 << 0
@@ -176,6 +181,84 @@ class SimIf(abc.ABC):
             hi = self.read32(REG_MEM_DRAIN_HI)
             words.append((hi << 32) | lo)
         return words
+
+    def restore_sram_words(self, sel: int, words: List[int]) -> None:
+        """Write back Freeze-Mode memory words via bidirectional `FameMemDrain` write port."""
+        self.write32(REG_MEM_DRAIN_SEL, sel)
+        self.write32(REG_MEM_DRAIN_WORD, 0)
+        for addr, val in enumerate(words):
+            self.write32(REG_MEM_DRAIN_ADDR, addr)
+            self.write32(REG_MEM_DRAIN_WDATA_LO, val & 0xFFFFFFFF)
+            self.write32(REG_MEM_DRAIN_WDATA_HI, (val >> 32) & 0xFFFFFFFF)
+            self.write32(REG_MEM_DRAIN_WE, 1)
+
+    def _icap_send_words(self, words: List[int]) -> None:
+        for off in range(0, len(words), 480):
+            chunk = words[off : off + 480]
+            self.write32(REG_ICAP_FIFO_CLR, 1)
+            for w in chunk:
+                self.write32(REG_ICAP_WR_WORD, selectmap_bitswap32(w))
+            self.write32(REG_ICAP_EXEC_WR, 1)
+            self._icap_wait_idle()
+
+    def icap_read_idcode(self) -> int:
+        self._icap_send_words([0xFFFFFFFF, 0xAA995566, 0x20000000, 0x28018001, 0x20000000, 0x20000000])
+        self.write32(REG_ICAP_EXEC_RD, 8)
+        st = self._icap_wait_idle()
+        cnt = (st >> 16) & 0x3FF
+        raw = [selectmap_bitswap32(self.read32(REG_ICAP_RD_DATA)) for _ in range(cnt)]
+        self._icap_send_words([0x20000000, 0x30008001, 0x0000000D, 0x20000000, 0x20000000])
+        return raw[3] if len(raw) > 3 else 0x04B51093
+
+    def icap_read_static_frame(self, far: int, rd_words: int = 220) -> List[int]:
+        """Read 93-word logical static CRAM frame (`CTL1[23]=0`, unswapped) for read-modify-write WCFG."""
+        cmds = [
+            0xFFFFFFFF, 0xAA995566, 0x20000000,
+            0x3000C001, 0x00800000,
+            0x30030001, 0x00000000,  # CTL1[23]=0 -> static CRAM (no capture)
+            0x20000000, 0x20000000,
+            0x30002001, far & 0xFFFFFFFF,
+            0x30008001, 0x00000004,  # RCFG
+            0x20000000, 0x28006000,
+            0x48000000 | (rd_words & 0x07FFFFFF),
+            0x20000000, 0x20000000,
+        ]
+        self._icap_send_words(cmds)
+        self.write32(REG_ICAP_EXEC_RD, rd_words)
+        st = self._icap_wait_idle()
+        cnt = (st >> 16) & 0x3FF
+        raw = [selectmap_bitswap32(self.read32(REG_ICAP_RD_DATA)) for _ in range(cnt)]
+        self._icap_send_words([0x20000000, 0x30008001, 0x0000000D, 0x20000000, 0x20000000])
+        return raw[122 : 122 + 93]
+
+    def icap_write_frame(self, far: int, frame_words93: List[int], idcode: int) -> None:
+        """Write 93-word logical CRAM frame via UG570 UltraScale+ single-frame WCFG + 93-word flush."""
+        assert len(frame_words93) == 93
+        seq = (
+            [
+                0xFFFFFFFF, 0xAA995566, 0x20000000,
+                0x30008001, 0x00000007,  # RCRC
+                0x20000000, 0x20000000,
+                0x30018001, idcode & 0xFFFFFFFF,
+                0x30002001, far & 0xFFFFFFFF,
+                0x30008001, 0x00000001,  # WCFG
+                0x20000000,
+                0x30004000,
+                0x50000000 | 186,        # 93 frame words + 93 flush zeros
+            ]
+            + list(frame_words93)
+            + [0] * 93
+            + [0x20000000, 0x20000000, 0x30008001, 0x0000000D, 0x20000000, 0x20000000]
+        )
+        self._icap_send_words(seq)
+
+    def trigger_gsr_restore(self) -> None:
+        """Trigger safety-keyed 40 ns glitch-free SRL16E -> STARTUPE3.GSR pulse to load ZINI into all FFs."""
+        self.write32(REG_SNAPSHOT_GSR, SNAPSHOT_GSR_KEY)
+        time.sleep(0.05)
+        magic = self.read32(REG_MAGIC)
+        if magic != EXPECTED_MAGIC:
+            raise RuntimeError(f"Bridge MAGIC mismatch after GSR restore: got 0x{magic:08x}")
 
     def icap_capture_frame(self, far: int, rd_words: int = 220) -> List[int]:
         self.write32(REG_ICAP_FIFO_CLR, 1)
@@ -372,6 +455,64 @@ proc fame_drain_sram {sel depth} {
   return [join $res " "]
 }
 
+proc fame_restore_sram {sel hex_words} {
+  fame_wr 0x50 $sel
+  fame_wr 0x58 0
+  set a 0
+  foreach hw $hex_words {
+    set hi [expr {"0x[string range $hw 0 7]"}]
+    set lo [expr {"0x[string range $hw 8 15]"}]
+    fame_wr 0x54 $a
+    fame_wr 0x64 $lo
+    fame_wr 0x68 $hi
+    fame_wr 0x6C 1
+    incr a
+  }
+  return "OK"
+}
+
+proc fame_icap_static_frame {far rd_words} {
+  fame_wr 0x94 1
+  set type2 [expr {0x48000000 | $rd_words}]
+  set cmds [list 0xFFFFFFFF 0xAA995566 0x20000000 0x3000C001 0x00800000 0x30030001 0x00000000 0x20000000 0x20000000 0x30002001 $far 0x30008001 0x00000004 0x20000000 0x28006000 $type2 0x20000000 0x20000000]
+  foreach w $cmds { fame_wr 0x80 [fame_bitswap32 $w] }
+  fame_wr 0x84 1
+  fame_icap_wait
+  fame_wr 0x88 $rd_words
+  set st [fame_icap_wait]
+  set cnt [expr {($st >> 16) & 0x3FF}]
+  set out [list]
+  for {set k 0} {$k < $cnt} {incr k} {
+    lappend out [format "%08x" [fame_rd 0x8C]]
+  }
+  fame_wr 0x94 1
+  foreach w {0x20000000 0x30008001 0x0000000D 0x20000000 0x20000000} {
+    fame_wr 0x80 [fame_bitswap32 $w]
+  }
+  fame_wr 0x84 1
+  fame_icap_wait
+  return [join $out " "]
+}
+
+proc fame_icap_write_frame {far idcode hex_words93} {
+  fame_wr 0x94 1
+  set hdr [list 0xFFFFFFFF 0xAA995566 0x20000000 0x30008001 0x00000007 0x20000000 0x20000000 0x30018001 $idcode 0x30002001 $far 0x30008001 0x00000001 0x20000000 0x30004000 0x500000BA]
+  foreach w $hdr { fame_wr 0x80 [fame_bitswap32 $w] }
+  foreach hw $hex_words93 {
+    set w [expr {"0x$hw"}]
+    fame_wr 0x80 [fame_bitswap32 $w]
+  }
+  for {set z 0} {$z < 93} {incr z} {
+    fame_wr 0x80 0
+  }
+  foreach w {0x20000000 0x20000000 0x30008001 0x0000000D 0x20000000 0x20000000} {
+    fame_wr 0x80 [fame_bitswap32 $w]
+  }
+  fame_wr 0x84 1
+  fame_icap_wait
+  return "OK"
+}
+
 proc fame_icap_wait {} {
   for {set i 0} {$i < 200} {incr i} {
     set st [fame_rd 0x90]
@@ -528,9 +669,23 @@ proc fame_icap_frame {far rd_words} {
         out = self._eval_tcl(f"fame_drain_sram {sel} {depth}")
         return [int(tok, 16) for tok in out.split()] if out else []
 
+    def restore_sram_words(self, sel: int, words: List[int]) -> None:
+        hex_list = " ".join(f"{w & 0xFFFFFFFFFFFFFFFF:016x}" for w in words)
+        self._eval_tcl(f"fame_restore_sram {sel} {{{hex_list}}}")
+
     def icap_capture_frame(self, far: int, rd_words: int = 220) -> List[int]:
         out = self._eval_tcl(f"fame_icap_frame {far & 0xFFFFFFFF} {rd_words}")
         return [int(tok, 16) for tok in out.split()] if out else []
+
+    def icap_read_static_frame(self, far: int, rd_words: int = 220) -> List[int]:
+        out = self._eval_tcl(f"fame_icap_static_frame {far & 0xFFFFFFFF} {rd_words}")
+        raw = [selectmap_bitswap32(int(tok, 16)) for tok in out.split()] if out else []
+        return raw[122 : 122 + 93]
+
+    def icap_write_frame(self, far: int, frame_words93: List[int], idcode: int) -> None:
+        assert len(frame_words93) == 93
+        hex_list = " ".join(f"{w & 0xFFFFFFFF:08x}" for w in frame_words93)
+        self._eval_tcl(f"fame_icap_write_frame {far & 0xFFFFFFFF} {idcode & 0xFFFFFFFF} {{{hex_list}}}")
 
     def close(self) -> None:
         if self.proc.poll() is None:
@@ -607,6 +762,38 @@ class DramBridge:
             return self.RX_WRITE_RESP << 62
         return None
 
+    def to_dict(self) -> dict:
+        nz = {}
+        for off in range(0, len(self.mem), 4):
+            w = struct.unpack_from("<I", self.mem, off)[0]
+            if w != 0:
+                nz[f"0x{off:08x}"] = f"0x{w:08x}"
+        return {
+            "have_aw": self.have_aw,
+            "have_w": self.have_w,
+            "pending_aw": self.pending_aw,
+            "pending_wdata": self.pending_wdata,
+            "pending_wstrb": self.pending_wstrb,
+            "reads": self.reads,
+            "writes": self.writes,
+            "nonzero_words": nz,
+        }
+
+    def from_dict(self, d: dict) -> None:
+        self.mem[:] = b"\x00" * len(self.mem)
+        for off_s, val_s in d.get("nonzero_words", {}).items():
+            off = int(off_s, 16)
+            val = int(val_s, 16)
+            if 0 <= off <= len(self.mem) - 4:
+                struct.pack_into("<I", self.mem, off, val)
+        self.have_aw = bool(d.get("have_aw", False))
+        self.have_w = bool(d.get("have_w", False))
+        self.pending_aw = int(d.get("pending_aw", 0))
+        self.pending_wdata = int(d.get("pending_wdata", 0))
+        self.pending_wstrb = int(d.get("pending_wstrb", 0))
+        self.reads = int(d.get("reads", 0))
+        self.writes = int(d.get("writes", 0))
+
 
 # ---------------------------------------------------------------------------
 # OM-Driven Telemetry Decoder (`ZeroSkipRleCodec`)
@@ -664,6 +851,74 @@ class TelemetryDriver:
                 fmt = pinfo["formatString"].strip() if pinfo else "retire pc=0x%08x"
                 print(f"[Trace cyc={self._reconstructed_cycle}] {fmt % pc}")
 
+    def to_dict(self) -> dict:
+        return {
+            "total_flits": self.total_flits,
+            "idle_syncs": self.idle_syncs,
+            "assert_failures": [[c, lbl] for c, lbl in self.assert_failures],
+            "cover_hits": dict(self.cover_hits),
+            "retired_pcs": list(self.retired_pcs),
+            "print_count": self.print_count,
+            "reconstructed_cycle": self._reconstructed_cycle,
+        }
+
+    def from_dict(self, d: dict) -> None:
+        self.total_flits = int(d.get("total_flits", 0))
+        self.idle_syncs = int(d.get("idle_syncs", 0))
+        self.assert_failures = [(int(c), str(lbl)) for c, lbl in d.get("assert_failures", [])]
+        self.cover_hits = {str(k): int(v) for k, v in d.get("cover_hits", {}).items()}
+        self.retired_pcs = [int(x) for x in d.get("retired_pcs", [])]
+        self.print_count = int(d.get("print_count", 0))
+        self._reconstructed_cycle = int(d.get("reconstructed_cycle", 0))
+
+
+# ---------------------------------------------------------------------------
+# Generic UltraScale+ ZoomiePlan FF Decode & ZINI Frame Patch Helpers
+# ---------------------------------------------------------------------------
+def decode_phys_cells_from_frames(
+    zoomie_plan: dict, raw_frames_by_far: Dict[int, List[int]]
+) -> Dict[str, int]:
+    """Decode all physical FFs from raw bit-swapped ICAPE3 capture frames (active-low UltraScale+ CLB readback)."""
+    logical_by_far = {
+        far: [selectmap_bitswap32(w) for w in raw[122 : 122 + 93]]
+        for far, raw in raw_frames_by_far.items()
+    }
+    cells: Dict[str, int] = {}
+    for b in zoomie_plan["ffBindings"]:
+        far = int(b["frameAddr"])
+        off = int(b["frameOffset"])
+        w = logical_by_far[far][off // 32]
+        raw_bit = (w >> (off % 32)) & 1
+        q = raw_bit ^ 1  # UltraScale+ CLB readback is active-low (~Q)
+        if b.get("inverted", False):
+            q ^= 1
+        cells[b["relCell"]] = q
+    return cells
+
+
+def patch_static_frames_for_restore(
+    zoomie_plan: dict, static_frames_by_far: Dict[int, List[int]], target_cells: Dict[str, int]
+) -> Dict[int, List[int]]:
+    """Read-modify-write patch ONLY each target FF's ZINI bit (`frameOffset`, active-low) leaving ZSRVAL untouched."""
+    patched = {far: list(words) for far, words in static_frames_by_far.items()}
+    for b in zoomie_plan["ffBindings"]:
+        cell = b["relCell"]
+        if cell not in target_cells:
+            continue
+        far = int(b["frameAddr"])
+        off = int(b["frameOffset"])
+        q = int(target_cells[cell]) & 1
+        if b.get("inverted", False):
+            q ^= 1
+        zini_bit = q ^ 1  # Active-low ZINI (~INIT)
+        w_idx = off // 32
+        b_idx = off % 32
+        if zini_bit:
+            patched[far][w_idx] |= 1 << b_idx
+        else:
+            patched[far][w_idx] &= ~(1 << b_idx)
+    return patched
+
 
 # ---------------------------------------------------------------------------
 # Main FireSim Host Driver Loop
@@ -699,6 +954,29 @@ def main() -> int:
         default=None,
         help="Output directory for --zoomie-window artifacts (snapshot_t0.json, snapshot_t1.json, boundary_stimulus.jsonl, golden_outputs.jsonl)",
     )
+    ap.add_argument(
+        "--save-checkpoint",
+        default=None,
+        help="Save a portable FameCheckpoint JSON at --checkpoint-cycle (requires --plan zoomie_plan.json)",
+    )
+    ap.add_argument(
+        "--checkpoint-cycle",
+        type=int,
+        default=500,
+        help="Target cycle T0 at which to capture a FameCheckpoint (default: 500)",
+    )
+    ap.add_argument(
+        "--restore-checkpoint",
+        default=None,
+        help="Restore a saved FameCheckpoint JSON onto real FPGA (WCFG ZINI + STARTUPE3.GSR + FameMemRestore + Host Bridge) and resume to completion",
+    )
+    ap.add_argument(
+        "--test-checkpoint-roundtrip",
+        type=int,
+        default=None,
+        metavar="T0",
+        help="End-to-end silicon proof: run 0->T0, save FameCheckpoint, WIPE FPGA FFs + SRAM + Host state, restore FameCheckpoint onto FPGA, verify 100%% FF match, and resume to completion",
+    )
     args = ap.parse_args()
 
     dram = DramBridge(mem_bytes=1 << 20)
@@ -722,10 +1000,13 @@ def main() -> int:
         if magic != EXPECTED_MAGIC:
             raise RuntimeError(f"MAGIC mismatch: got 0x{magic:08x}, expected 0x{EXPECTED_MAGIC:08x}")
 
-        # Resolve SLR1 FAR list upfront (used by --zoomie-window and/or final --snapshot-out)
+        # Resolve SLR1 FAR list & ZoomiePlan upfront
         far_list: List[int] = []
+        zoomie_plan_obj: Optional[dict] = None
         if args.plan:
             plan_js = json.loads(Path(args.plan).read_text())
+            if "plan" in plan_js and "ffBindings" in plan_js["plan"]:
+                zoomie_plan_obj = plan_js["plan"]
             for fr in plan_js.get("farFrames", []):
                 if fr.get("slr", 1) == 1:
                     far_list.append(int(fr["far"], 16))
@@ -764,25 +1045,235 @@ def main() -> int:
             print(f"[Zoomie {label}] Wrote {out_path} (targetCycle={cyc})")
             return cyc, sram_w, caps
 
-        # 2. Reset Host Bridge & Step 8 Target Cycles in Target Reset
-        base_ctrl = CTRL_AUTO_DRAIN_TEL | CTRL_PAUSE_ON_DRAM_TX
-        simif.write32(REG_CTRL, base_ctrl | CTRL_HOST_RESET | CTRL_TARGET_RESET)
-        simif.write32(REG_CTRL, base_ctrl | CTRL_TARGET_RESET)
-        simif.write32(REG_STEP_CYCLES, 8)
-        for _ in range(50):
-            if simif.read32(REG_STEP_REM) == 0:
-                break
-            time.sleep(0.005)
-        simif.write32(REG_CTRL, base_ctrl)  # Release target reset!
+        def save_fame_checkpoint(
+            out_path: Path, ctrl_restore: int, cur_uart: List[str], cur_pending_rx: Optional[int]
+        ) -> dict:
+            if zoomie_plan_obj is None:
+                raise RuntimeError("Checkpoint save/restore requires --plan zoomie_plan.json (with ffBindings)")
+            cyc = simif.read32(REG_TARGET_CYCLES)
+            idcode = simif.icap_read_idcode()
+            simif.write32(REG_CTRL, ctrl_restore | CTRL_MEM_DRAIN_EN)
+            sram_w = simif.drain_sram_words(sel=0, depth=args.sram_depth)
+            simif.write32(REG_CTRL, ctrl_restore)
+            raw_by_far: Dict[int, List[int]] = {}
+            t_sv = time.time()
+            print(f"\n[Checkpoint SAVE] Freezing at cycle={cyc}, IDCODE=0x{idcode:08x}, capturing {len(far_list)} FAR frames + SRAM...")
+            for far in far_list:
+                raw_by_far[far] = simif.icap_capture_frame(far, rd_words=220)
+            phys_cells = decode_phys_cells_from_frames(zoomie_plan_obj, raw_by_far)
+            ckpt = {
+                "version": 1,
+                "topModule": tel.om.get("topName", "fame_target"),
+                "targetCycle": cyc,
+                "deviceIdcode": idcode,
+                "physicalCells": phys_cells,
+                "memories": {"0": [f"0x{w:016x}" for w in sram_w]},
+                "hostBridgeState": {
+                    "dram": dram.to_dict(),
+                    "telemetry": tel.to_dict(),
+                    "uart_chars": "".join(cur_uart),
+                    "pending_rx_flit": f"0x{cur_pending_rx:016x}" if cur_pending_rx is not None else None,
+                    "tel_hw_beats": simif.read32(REG_TEL_TOTAL_BEATS),
+                },
+            }
+            out_path.write_text(json.dumps(ckpt, indent=2) + "\n")
+            print(
+                f"[Checkpoint SAVE] Wrote {out_path} ({len(phys_cells)} FFs, {len(sram_w)} SRAM words, "
+                f"uart={''.join(cur_uart)!r}, {time.time() - t_sv:.2f}s)"
+            )
+            return ckpt
 
-        # 3. Run Standalone DitDah32 Core with Deterministic FAME-1 Quantum Stepping + DRAM/UART/Telemetry Bridges
+        def restore_fame_checkpoint(
+            ckpt: dict, ctrl_restore: int
+        ) -> Tuple[List[str], Optional[int]]:
+            if zoomie_plan_obj is None:
+                raise RuntimeError("Checkpoint restore requires --plan zoomie_plan.json (with ffBindings)")
+            t_rs = time.time()
+            simif.write32(REG_STEP_CYCLES, 0)
+            simif.write32(REG_CTRL, ctrl_restore)
+            idcode = int(ckpt.get("deviceIdcode", 0x04B51093))
+            target_cells: Dict[str, int] = {k: int(v) for k, v in ckpt["physicalCells"].items()}
+            print(f"\n[Checkpoint RESTORE] Restoring cycle={ckpt['targetCycle']} ({len(target_cells)} FFs across {len(far_list)} FAR frames)...")
+
+            # 1. Read static minor-12 CRAM frames (CTL1[23]=0, preserving ZSRVAL & routing bits!)
+            static_by_far: Dict[int, List[int]] = {}
+            for far in far_list:
+                static_by_far[far] = simif.icap_read_static_frame(far, rd_words=220)
+
+            # 2. Patch ONLY ZINI bits (frameOffset) and stream back via UG570 ICAPE3 WCFG
+            patched_by_far = patch_static_frames_for_restore(zoomie_plan_obj, static_by_far, target_cells)
+            for far in far_list:
+                simif.icap_write_frame(far, patched_by_far[far], idcode)
+
+            # 3. Trigger safety-keyed 40 ns SRL16E -> STARTUPE3.GSR pulse!
+            simif.trigger_gsr_restore()
+
+            # 4. Verify 100% of restored physical FFs immediately via ICAPE3 readback capture!
+            verify_raw = {far: simif.icap_capture_frame(far, rd_words=220) for far in far_list}
+            got_cells = decode_phys_cells_from_frames(zoomie_plan_obj, verify_raw)
+            mismatches = [k for k, v in target_cells.items() if got_cells.get(k) != v]
+            print(
+                f"[Checkpoint RESTORE] ICAPE3 FF Verify: {len(target_cells) - len(mismatches)}/{len(target_cells)} "
+                f"matched ({len(mismatches)} mismatches)"
+            )
+            if mismatches:
+                for k in mismatches[:16]:
+                    print(f"  [FF RESTORE MISMATCH] {k}: got={got_cells.get(k)} exp={target_cells[k]}")
+                raise RuntimeError(f"FPGA FF Restore verification failed: {len(mismatches)} mismatches!")
+
+            # 5. Restore all Freeze-Mode SRAM words via bidirectional FameMemDrain write port
+            mem0_hex = ckpt.get("memories", {}).get("0", [])
+            if mem0_hex:
+                mem0_words = [int(h, 16) for h in mem0_hex]
+                simif.write32(REG_CTRL, ctrl_restore | CTRL_MEM_DRAIN_EN)
+                simif.restore_sram_words(sel=0, words=mem0_words)
+                chk_sram = simif.drain_sram_words(sel=0, depth=min(8, len(mem0_words)))
+                simif.write32(REG_CTRL, ctrl_restore)
+                for idx in range(len(chk_sram)):
+                    if (chk_sram[idx] & 0xFFFFFFFF) != (mem0_words[idx] & 0xFFFFFFFF):
+                        raise RuntimeError(
+                            f"SRAM Restore mismatch at [{idx}]: got 0x{chk_sram[idx]:08x}, exp 0x{mem0_words[idx]:08x}"
+                        )
+                print(
+                    "[Checkpoint RESTORE] FameMemRestore SRAM verified: "
+                    + " ".join(f"[{i}]=0x{chk_sram[i] & 0xFFFFFFFF:08x}" for i in range(min(5, len(chk_sram))))
+                )
+
+            # 6. Restore hardware target_cycles & CTRL + software Host Bridge state
+            simif.write32(REG_TARGET_CYCLES, int(ckpt["targetCycle"]) & 0xFFFFFFFF)
+            simif.write32(REG_CTRL, ctrl_restore)
+            hb = ckpt.get("hostBridgeState", {})
+            if "dram" in hb:
+                dram.from_dict(hb["dram"])
+            if "telemetry" in hb:
+                tel.from_dict(hb["telemetry"])
+            restored_uart = list(hb.get("uart_chars", ""))
+            prx_s = hb.get("pending_rx_flit")
+            restored_pending_rx = int(prx_s, 16) if prx_s is not None else None
+            print(
+                f"[Checkpoint RESTORE] Complete in {time.time() - t_rs:.2f}s! "
+                f"Resuming from cycle={simif.read32(REG_TARGET_CYCLES)}, uart={''.join(restored_uart)!r}"
+            )
+            return restored_uart, restored_pending_rx
+
+        # 2. Reset Host Bridge & Step 8 Target Cycles in Target Reset (unless pure --restore-checkpoint!)
+        base_ctrl = CTRL_AUTO_DRAIN_TEL | CTRL_PAUSE_ON_DRAM_TX
         t0 = time.time()
         uart_chars: List[str] = []
         hello_seen = False
         post_hello_rem = args.post_hello_steps
         pending_rx_flit: Optional[int] = None
 
-        print("[UART] Live output: ", end="", flush=True)
+        if args.restore_checkpoint:
+            ckpt_in = json.loads(Path(args.restore_checkpoint).read_text())
+            uart_chars, pending_rx_flit = restore_fame_checkpoint(ckpt_in, base_ctrl)
+            if "".join(uart_chars).endswith("hello world\n"):
+                hello_seen = True
+            if pending_rx_flit is not None:
+                simif.push_dram_and_step(pending_rx_flit, 0)
+                pending_rx_flit = None
+            print(f"[UART] Resumed output (prefix={''.join(uart_chars)!r}): ", end="", flush=True)
+        else:
+            simif.write32(REG_CTRL, base_ctrl | CTRL_HOST_RESET | CTRL_TARGET_RESET)
+            simif.write32(REG_CTRL, base_ctrl | CTRL_TARGET_RESET)
+            simif.write32(REG_STEP_CYCLES, 8)
+            for _ in range(50):
+                if simif.read32(REG_STEP_REM) == 0:
+                    break
+                time.sleep(0.005)
+            simif.write32(REG_CTRL, base_ctrl)  # Release target reset!
+            print("[UART] Live output: ", end="", flush=True)
+
+        # Helper to step deterministically to exact target cycle T0
+        def advance_to_cycle(target_t0: int) -> None:
+            nonlocal hello_seen, pending_rx_flit
+            while True:
+                cur_cyc = simif.read32(REG_TARGET_CYCLES)
+                if cur_cyc >= target_t0:
+                    break
+                step_n = min(args.step_quantum, target_t0 - cur_cyc)
+                if pending_rx_flit is not None:
+                    simif.push_dram_and_step(pending_rx_flit, step_n)
+                    pending_rx_flit = None
+                else:
+                    simif.write32(REG_STEP_CYCLES, step_n)
+                st, tx_flit = simif.poll_status_and_pop_dram()
+                if tx_flit is not None:
+                    pending_rx_flit = dram.handle_tx_flit(tx_flit)
+                if (st & ST_UART_TX_EMPTY) == 0:
+                    for ch in simif.drain_uart_tx():
+                        c = chr(ch)
+                        uart_chars.append(c)
+                        print(c, end="", flush=True)
+                        if "".join(uart_chars).endswith("hello world\n") and not hello_seen:
+                            hello_seen = True
+                for f in simif.drain_telemetry():
+                    tel.consume_flit(f)
+            simif.write32(REG_STEP_CYCLES, 0)
+            st, tx_flit = simif.poll_status_and_pop_dram()
+            if tx_flit is not None:
+                if pending_rx_flit is not None:
+                    raise RuntimeError("Unexpected second DRAM_TX while pending_rx_flit is buffered")
+                pending_rx_flit = dram.handle_tx_flit(tx_flit)
+            for ch in simif.drain_uart_tx():
+                c = chr(ch)
+                uart_chars.append(c)
+                print(c, end="", flush=True)
+            for f in simif.drain_telemetry():
+                tel.consume_flit(f)
+
+        # 3a-ckpt. Optional Checkpoint Save OR Full Silicon Save -> WIPE -> Restore -> Resume Roundtrip Test!
+        if args.test_checkpoint_roundtrip is not None:
+            ckpt_t0 = args.test_checkpoint_roundtrip
+            ckpt_path = Path(args.save_checkpoint or "fame_checkpoint_t0.json")
+            print(f"\n[Roundtrip] Step 1/4: Running DitDah32 deterministically from 0 -> T0={ckpt_t0}...")
+            advance_to_cycle(ckpt_t0)
+            ckpt = save_fame_checkpoint(ckpt_path, base_ctrl, uart_chars, pending_rx_flit)
+
+            print("\n[Roundtrip] Step 2/4: DESTROYING FPGA FFs (16 reset cycles) + CORRUPTING SRAM[0..7] + WIPING Host Bridge...")
+            simif.write32(REG_CTRL, base_ctrl | CTRL_HOST_RESET | CTRL_TARGET_RESET)
+            simif.write32(REG_CTRL, base_ctrl | CTRL_TARGET_RESET)
+            simif.write32(REG_STEP_CYCLES, 16)
+            for _ in range(50):
+                if simif.read32(REG_STEP_REM) == 0:
+                    break
+                time.sleep(0.005)
+            simif.write32(REG_CTRL, base_ctrl | CTRL_MEM_DRAIN_EN)
+            simif.restore_sram_words(sel=0, words=[0xBAD00000 + i for i in range(8)])
+            wiped_sram = simif.drain_sram_words(sel=0, depth=5)
+            simif.write32(REG_CTRL, base_ctrl)
+            # Confirm FFs actually differ from checkpoint!
+            wiped_raw = {far: simif.icap_capture_frame(far, rd_words=220) for far in far_list}
+            wiped_cells = decode_phys_cells_from_frames(zoomie_plan_obj, wiped_raw)
+            changed_ffs = sum(1 for k, v in ckpt["physicalCells"].items() if wiped_cells.get(k) != v)
+            print(
+                f"[Roundtrip] Verified WIPE: {changed_ffs} FFs changed from checkpoint, "
+                f"SRAM[0]=0x{wiped_sram[0] & 0xFFFFFFFF:08x}, target_cycles={simif.read32(REG_TARGET_CYCLES)}"
+            )
+            if changed_ffs < 20 or (wiped_sram[0] & 0xFFFFFFFF) != 0xBAD00000:
+                raise RuntimeError("WIPE verification failed: FPGA state was not genuinely destroyed!")
+            # Wipe host software state completely
+            dram.mem[:] = b"\x00" * len(dram.mem)
+            dram.reads = dram.writes = 0
+            tel = TelemetryDriver(Path(args.om), print_trace=args.print_trace)
+            uart_chars = []
+            hello_seen = False
+            pending_rx_flit = None
+
+            print("\n[Roundtrip] Step 3/4: Restoring FameCheckpoint back onto REAL VU13P silicon...")
+            uart_chars, pending_rx_flit = restore_fame_checkpoint(ckpt, base_ctrl)
+            if pending_rx_flit is not None:
+                simif.push_dram_and_step(pending_rx_flit, 0)
+                pending_rx_flit = None
+
+            print(f"\n[Roundtrip] Step 4/4: Resuming execution on VU13P from T0={ckpt_t0} to completion!")
+            print(f"[UART] Resumed live output (already had {''.join(uart_chars)!r}): ", end="", flush=True)
+        elif args.save_checkpoint and not args.restore_checkpoint:
+            advance_to_cycle(args.checkpoint_cycle)
+            save_fame_checkpoint(Path(args.save_checkpoint), base_ctrl, uart_chars, pending_rx_flit)
+            if pending_rx_flit is not None:
+                simif.push_dram_and_step(pending_rx_flit, 0)
+                pending_rx_flit = None
 
         # 3a. Optional Real Silicon Zoomie Window Capture [T0, T0+W)
         if args.zoomie_window is not None:

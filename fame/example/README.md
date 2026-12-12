@@ -15,9 +15,9 @@ This example migrates the standalone RV32E/C/I RISC-V core (**`DitDah32`**), `Ua
   - Automatically lifts all `ltl.assert` / `ltl.cover` / `firrtl.printf` across the DUT into an isolated Syntheke **`FameTelemetryProtocol`** slot compressed by **`ZeroSkipRleCodec`**.
 - **FAME-1 Clock Gating & State Snapshot (`DitDah32FameTop`)**:
   - `Fame1TransformPass` wraps the target island behind `@FamePlatform`:
-    - `@Simulation`: `AbstractClockGate` + `AbstractIcapStub` (Verilator).
-    - `@XilinxFpga`: `BUFGCE` + `ICAPE3` + Freeze-Mode `fame_mem_drain_clk_buffer` (VU13P).
-  - `StateSnapshotPass` records all architectural FFs into `fame_om.json` for `.ll` + `ICAPE3` capture and simulator-agnostic `FameReplayBundle` emission.
+    - `@Simulation`: `AbstractClockGate` + `AbstractIcapStub` + `AbstractStartupStub` (Verilator).
+    - `@XilinxFpga`: `BUFGCTRL` (`INIT_OUT=0, PRESELECT_I0="FALSE"` for zero-glitch `GSR` snapshot restore) + `ICAPE3` + `STARTUPE3` (`GSR`/`EOS`) + bidirectional Freeze-Mode `fame_mem_drain_clk_buffer` (VU13P).
+  - `StateSnapshotPass` adds bidirectional Freeze-Mode `fame_mem_drain_{en,sel,addr,word,we,wdata,data}` across all `firrtl.mem` (BRAM + URAM) and records architectural FFs into `fame_om.json`.
 
 ## Quick Start: Local Verilator Meta-Simulation
 
@@ -40,6 +40,7 @@ This example migrates the standalone RV32E/C/I RISC-V core (**`DitDah32`**), `Ua
      /tmp/ditdah32/sim/DitDah32FameTop.sv \
      /tmp/ditdah32/sim/AbstractClockGate.sv \
      /tmp/ditdah32/sim/AbstractIcapStub.sv \
+     /tmp/ditdah32/sim/AbstractStartupStub.sv \
      fame/example/host/cpp/main_verilator.cpp
 
    /tmp/ditdah32/obj/VDitDah32FameTop_210637cf \
@@ -144,4 +145,54 @@ This example migrates the standalone RV32E/C/I RISC-V core (**`DitDah32`**), `Ua
      --snapshot-t1 /tmp/ditdah32/fpga/zoomie_capture/snapshot_t1.json
    ```
    Replay on untouched original Zaozi RTL (`fame/example/host/cpp/zoomie_rtl_replay_tb.sv` + `zoomie_replay_main.cpp`) and/or post-impl physical netlist (`zoomie_phys_replay_tb.sv`) with Verilator `--trace` to dump cycle-accurate `.vcd` waveforms and verify 100% output & `T1` state match against the second real VU13P `ICAPE3` capture.
+
+## Formal FPGA Checkpoint Save / Restore & Sim-to-FPGA Hot-Switch
+
+Built on top of the same zero-`DONT_TOUCH` infrastructure (`ICAPE3` minor-12 `ZINI`-only read-modify-write `WCFG` + GSR-immune `SRL16E` 40 ns `STARTUPE3.GSR` pulse + `BUFGCTRL(INIT_OUT=0, PRESELECT_I0="FALSE")` + bidirectional Freeze-Mode `FameMemRestore`):
+
+### 1. FPGA Checkpoint Save, Wipe, Restore & Resume (`firesim_host.py`)
+- **End-to-end silicon roundtrip proof** (run `0 -> 500`, save `FameCheckpoint`, wipe FPGA FFs + corrupt SRAM + wipe host bridges, restore via `ICAPE3 WCFG` + `STARTUPE3.GSR` + `FameMemRestore`, verify 100% FF match, and resume `500 -> completion`):
+  ```bash
+  python3 fame/example/host/python/firesim_host.py \
+    --backend jtag-axi \
+    --program /tmp/ditdah32/fpga/fame_ditdah32.bit \
+    --probes /tmp/ditdah32/fpga/fame_ditdah32.ltx \
+    --image /tmp/ditdah32/hello.bin \
+    --om /tmp/ditdah32/fpga/fame_om.json \
+    --plan /tmp/ditdah32/fpga/zoomie_plan.json \
+    --test-checkpoint-roundtrip 500 \
+    --save-checkpoint /tmp/ditdah32/fpga/fpga_ckpt_t0.json \
+    --max-steps 800 --step-quantum 64
+  ```
+- **Standalone save / restore**: pass `--save-checkpoint <out.json> --checkpoint-cycle 500` or `--restore-checkpoint <ckpt.json>`. Offline CLI tools `ZoomieCli checkpoint` and `ZoomieCli prepare-restore` convert between raw `ICAPE3` captures, portable `FameCheckpoint` JSON, and pre-built UG570 `WCFG` frame packets.
+
+### 2. Software RTL Simulation $\rightarrow$ Real FPGA Hot-Switch (`Sim -> FPGA`)
+1. **Emit a generic RTL state dumper (`rtl_dump_state.sv`) from `fame_rtl_ts.json`**:
+   ```bash
+   mill fame.runMain me.jiuyang.zaozi.fame.snapshot.ZoomieCli emit-sim-dumper \
+     /tmp/ditdah32/fpga/fame_rtl_ts.json \
+     /tmp/ditdah32/sim_hotswitch/rtl_dump_state.sv --inst u_target
+   ```
+2. **Run untouched original Zaozi RTL in Verilator (`0 -> T0`) and dump a software RTL checkpoint**:
+   Compile `DitDah32FameTop.sv` + `fame/example/host/cpp/sim_checkpoint_tb.sv` + `sim_checkpoint_main.cpp` (with `-I/tmp/ditdah32/sim_hotswitch`) and run `--checkpoint-cycle 500 --out /tmp/ditdah32/sim_hotswitch/sim_rtl_checkpoint_t0.json`.
+3. **Encode Pre-Opt RTL State $\rightarrow$ Physical FPGA `FameCheckpoint` (Direct/Inverted/BoolDecode + Z3 $k$-Cycle BMC for Retiming Islands)**:
+   ```bash
+   mill fame.runMain me.jiuyang.zaozi.fame.snapshot.ZoomieCli sim-to-fpga \
+     /tmp/ditdah32/fpga/zoomie_rtl_map.json \
+     /tmp/ditdah32/fpga/fame_rtl_ts.json \
+     /tmp/ditdah32/fpga/target_funcsim.v \
+     /tmp/ditdah32/sim_hotswitch/sim_rtl_checkpoint_t0.json \
+     /tmp/ditdah32/sim_hotswitch/fpga_hot_checkpoint_t0.json \
+     --idcode 0x04b51093
+   ```
+4. **Hot-Switch directly onto real VU13P silicon and resume `T0 -> completion`**:
+   ```bash
+   python3 fame/example/host/python/firesim_host.py \
+     --backend jtag-axi \
+     --image /tmp/ditdah32/hello.bin \
+     --om /tmp/ditdah32/fpga/fame_om.json \
+     --plan /tmp/ditdah32/fpga/zoomie_plan.json \
+     --restore-checkpoint /tmp/ditdah32/sim_hotswitch/fpga_hot_checkpoint_t0.json \
+     --max-steps 800 --step-quantum 64
+   ```
 

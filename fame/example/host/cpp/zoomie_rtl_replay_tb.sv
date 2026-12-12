@@ -49,6 +49,8 @@ module zoomie_rtl_replay_tb (
     .fame_mem_drain_sel  (fame_mem_drain_sel),
     .fame_mem_drain_addr (fame_mem_drain_addr),
     .fame_mem_drain_word (fame_mem_drain_word),
+    .fame_mem_drain_we   (1'b0),
+    .fame_mem_drain_wdata(64'd0),
     .fame_mem_drain_data (fame_mem_drain_data)
   );
 

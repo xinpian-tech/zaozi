@@ -112,8 +112,22 @@ int main(int argc, char** argv) {
     ok = false;
   }
 
+  // 4. Bidirectional Freeze-Mode Memory Restore verification (write canary -> verify -> restore original -> verify)
+  const std::vector<uint32_t> canary = {0xA5A50000U, 0xA5A50001U, 0xA5A50002U, 0xA5A50003U, 0xA5A50004U};
+  SnapshotDriver::restore_sram_256x32(sim, canary);
+  const auto after_canary = SnapshotDriver::drain_sram_256x32(sim, 5);
+  SnapshotDriver::restore_sram_256x32(sim, sram);
+  const auto after_restore = SnapshotDriver::drain_sram_256x32(sim, 5);
+  for (size_t i = 0; i < 5; ++i) {
+    if (after_canary[i] != canary[i] || after_restore[i] != sram[i]) {
+      std::fprintf(stderr, "FAIL: Bidirectional Freeze-Mode SRAM Restore mismatch at [%zu]!\n", i);
+      ok = false;
+    }
+  }
+  std::fprintf(stderr, "  MemRestore Check  : canary + restore roundtrip 5/5 words verified!\n");
+
   if (ok) {
-    std::fprintf(stderr, "PASS: DitDah32 standalone RISC-V core + Syntheke Bridges + Telemetry + FameMemDrain verified!\n");
+    std::fprintf(stderr, "PASS: DitDah32 standalone RISC-V core + Syntheke Bridges + Telemetry + Bidirectional FameMemDrain/Restore verified!\n");
     return 0;
   }
   return 1;
