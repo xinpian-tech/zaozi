@@ -5,11 +5,14 @@ package me.jiuyang.zaozi.circtlib.tests
 import org.llvm.circt.scalalib.capi.dialect.firrtl.{
   given_DialectApi,
   given_FirrtlBundleFieldApi,
+  given_FirrtlClassElementApi,
   given_FirrtlDirectionApi,
   given_TypeApi,
   DialectApi as FirrtlDialect,
   FirrtlBundleFieldApi,
+  FirrtlClassElementApi,
   FirrtlConvention,
+  FirrtlDirection,
   FirrtlEventControl,
   FirrtlLayerConvention,
   FirrtlNameKind,
@@ -68,6 +71,27 @@ object Smoke extends TestSuite:
           test("Create Circuit"):
             val circuit: Circuit = summon[CircuitApi].op("Passthrough")
             circuit.appendToModule()
+        test("C-API helpers, getClassTpe, and AsyncReset"):
+          val ft     = summon[FirrtlTypeApi]
+          assert(ft.getAsyncReset.isAsyncReset)
+          assert(!ft.getReset.isAsyncReset)
+          val elem   = summon[FirrtlClassElementApi].createFirrtlClassElement("x", FirrtlDirection.Out, ft.getInteger)
+          val clsTpe = ft.getClassTpe("DemoMeta", Seq(elem))
+          assert(clsTpe.isClass)
+          val out    = StringBuilder()
+          clsTpe.print(out ++= _)
+          assert(out.toString.contains("@DemoMeta"))
+          val mod    =
+            summon[ModuleApi].op("HelperTop", unknownLocation, FirrtlConvention.Scalarized, Seq.empty, Seq.empty)
+          val arg0   = mod.block.addArgumentValue(1.getUInt, unknownLocation)
+          assert(!arg0.isNull && !mod.operation.isNull)
+          assert(
+            mod.operation.getNumRegions == 1L && mod.operation.getNumOperands == 0L && mod.operation.getNumAttributes > 0L
+          )
+          assert(mod.operation.getDiscardableAttributeByName("missing").isNull)
+          val na     = summon[NamedAttributeApi].namedAttributeGet("demo".identifierGet, "val".stringAttrGet)
+          assert(na.name.str == "demo" && na.attribute.stringAttrGetValue == "val")
+          mod.operation.destroy()
         test("Declare instantiated modules"):
           val api          = summon[FirrtlBundleFieldApi]
           given MlirModule = summon[MlirModuleApi].moduleCreateEmpty(unknownLocation)

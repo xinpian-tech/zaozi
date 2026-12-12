@@ -285,7 +285,11 @@ trait OperationApi extends HasSegment[Operation] with HasSizeOf[Operation]:
     )(
       using arena: Arena
     ):                                                   Value
+    inline def getNumOperands:                           Long
     inline def getNumResults:                            Long
+    inline def getNumAttributes:                         Long
+    inline def getNumRegions:                            Long
+    inline def isNull:                                   Boolean
     inline def verify:                                   Boolean
     inline def getSuccessor(
       pos:         Long
@@ -472,6 +476,12 @@ trait BlockApi extends HasSegment[Block] with HasSizeOf[Block]:
     )(
       using arena: Arena
     ):                                                                                 Operation
+    inline def addArgumentValue(
+      tpe:         Type,
+      loc:         Location
+    )(
+      using arena: Arena
+    ):                                                                                 Value
     inline def insertArgument(
       pos:         Int,
       tpe:         Type,
@@ -524,6 +534,7 @@ trait ValueApi extends HasSegment[Value] with HasSizeOf[Value]:
       using arena: Arena
     ):                                         Unit
     inline def replaceAllUsesOfWith(w: Value): Unit
+    inline def isNull:                         Boolean
     inline def isOpResult:                     Boolean
     inline def isBlockArgument:                Boolean
     inline def opResultGetOwner(
@@ -583,9 +594,10 @@ trait AttributeApi extends HasSegment[Attribute] with HasSizeOf[Attribute]:
     context:     Context
   ):                                                      Attribute
   extension (attribute: Attribute)
+    inline def isNull: Boolean
     inline def getType(
       using arena: Arena
-    ):                                                    Type
+    ):                 Type
   // Location
   extension (attribute: Attribute) inline def isLocation: Boolean
   // Array
@@ -823,6 +835,9 @@ trait NamedAttributeApi extends HasSegment[NamedAttribute] with HasSizeOf[NamedA
   )(
     using arena: Arena
   ): NamedAttribute
+  extension (namedAttribute: NamedAttribute)
+    inline def name:      Identifier
+    inline def attribute: Attribute
 end NamedAttributeApi
 
 class Identifier(val _segment: MemorySegment)

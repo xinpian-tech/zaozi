@@ -92,6 +92,7 @@ given AttributeApi with
     context:     Context
   ): Attribute = Attribute(mlirAttributeGetNull(arena))
   extension (attribute: Attribute)
+    inline def isNull: Boolean = MlirAttribute.ptr(attribute.segment).address == 0L
     inline def getType(
       using arena: Arena
     ): Type = Type(mlirAttributeGetType(arena, attribute.segment))
@@ -351,6 +352,8 @@ given NamedAttributeApi with
   ): NamedAttribute = NamedAttribute(mlirNamedAttributeGet(arena, identifier.segment, attribute.segment))
 
   extension (namedAttribute: NamedAttribute)
-    inline def segment: MemorySegment = namedAttribute._segment
-    inline def sizeOf:  Int           = MlirNamedAttribute.sizeof().toInt
+    inline def name:      Identifier    = Identifier(MlirNamedAttribute.name(namedAttribute.segment))
+    inline def attribute: Attribute     = Attribute(MlirNamedAttribute.attribute(namedAttribute.segment))
+    inline def segment:   MemorySegment = namedAttribute._segment
+    inline def sizeOf:    Int           = MlirNamedAttribute.sizeof().toInt
 end given

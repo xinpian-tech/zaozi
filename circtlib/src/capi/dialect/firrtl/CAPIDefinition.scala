@@ -332,6 +332,10 @@ trait TypeApi:
       using arena: Arena,
       context:     Context
     ): Type
+  inline def getAsyncReset(
+    using arena: Arena,
+    context:     Context
+  ):                                                                                Type
   inline def getReset(
     using arena: Arena,
     context:     Context
@@ -364,6 +368,7 @@ trait TypeApi:
   extension (tpe:                Type)
     inline def isAnalog:     Boolean
     inline def isAnyRef:     Boolean
+    inline def isAsyncReset: Boolean
     inline def isBoolean:    Boolean
     inline def isBundle:     Boolean
     inline def isClass:      Boolean

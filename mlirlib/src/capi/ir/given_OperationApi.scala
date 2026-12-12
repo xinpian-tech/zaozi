@@ -20,6 +20,9 @@ import org.llvm.mlir.CAPI.{
   mlirOperationGetLocation,
   mlirOperationGetName,
   mlirOperationGetNextInBlock,
+  mlirOperationGetNumAttributes,
+  mlirOperationGetNumOperands,
+  mlirOperationGetNumRegions,
   mlirOperationGetNumResults,
   mlirOperationGetOperand,
   mlirOperationGetParentOperation,
@@ -155,9 +158,17 @@ given OperationApi with
     )(
       using arena: Arena
     ): Value = Value(mlirOperationGetResult(arena, operation.segment, pos))
-    inline def getNumResults: Long    =
+    inline def getNumOperands:   Long    =
+      mlirOperationGetNumOperands(operation.segment)
+    inline def getNumResults:    Long    =
       mlirOperationGetNumResults(operation.segment)
-    inline def verify:        Boolean =
+    inline def getNumAttributes: Long    =
+      mlirOperationGetNumAttributes(operation.segment)
+    inline def getNumRegions:    Long    =
+      mlirOperationGetNumRegions(operation.segment)
+    inline def isNull:           Boolean =
+      MlirOperation.ptr(operation.segment).address == 0L
+    inline def verify:           Boolean =
       mlirOperationVerify(operation.segment)
     inline def getSuccessor(
       pos:         Long
