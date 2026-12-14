@@ -332,8 +332,7 @@ object BitsSpec extends TestSuite:
           io.widenBits.dontCare()
           io.bits := (io.a << io.c).bits(p.width - 1, 0)
       ShiftLeftUInt.verilogTest(BitsSpecParameter(8))(
-        "wire [262:0] _GEN_0 = {255'h0, a} << c;",
-        "assign bits = _GEN_0[7:0];"
+        "assign bits = a << c;"
       )
 
     test(">> int"):

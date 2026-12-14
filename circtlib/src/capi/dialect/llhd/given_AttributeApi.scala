@@ -6,7 +6,6 @@ import org.llvm.circt.CAPI.{
   llhdAttrIsATimeAttr,
   llhdTimeAttrGet,
   llhdTimeAttrGetDelta,
-  llhdTimeAttrGetEpsilon,
   llhdTimeAttrGetSeconds,
   llhdTimeAttrGetTimeUnit
 }
@@ -20,17 +19,15 @@ given AttributeApi with
   def TimeAttrGet(
     timeUnit:    String,
     seconds:     BigInt,
-    delta:       BigInt,
-    epsilon:     BigInt
+    delta:       BigInt
   )(
     using arena: Arena,
     context:     Context
   ): Attribute = Attribute(
-    llhdTimeAttrGet(arena, context.segment, timeUnit.toStringRef.segment, seconds.toLong, delta.toLong, epsilon.toLong)
+    llhdTimeAttrGet(arena, context.segment, timeUnit.toStringRef.segment, seconds.toLong, delta.toLong)
   )
   extension (attribute: Attribute)
     def TimeAttrGetDelta():   BigInt = llhdTimeAttrGetDelta(attribute.segment)
-    def TimeAttrGetEpsilon(): BigInt = llhdTimeAttrGetEpsilon(attribute.segment)
     def TimeAttrGetSeconds(): BigInt = llhdTimeAttrGetSeconds(attribute.segment)
     def TimeAttrGetTimeUnit(
     )(

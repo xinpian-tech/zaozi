@@ -223,7 +223,6 @@ llhdRefTypeGet               # header: $CIRCT_INSTALL_PATH/include/circt-c/Diale
 llhdRefTypeGetNestedType     # header: $CIRCT_INSTALL_PATH/include/circt-c/Dialect/LLHD.h
 llhdTimeAttrGet              # header: $CIRCT_INSTALL_PATH/include/circt-c/Dialect/LLHD.h
 llhdTimeAttrGetDelta         # header: $CIRCT_INSTALL_PATH/include/circt-c/Dialect/LLHD.h
-llhdTimeAttrGetEpsilon       # header: $CIRCT_INSTALL_PATH/include/circt-c/Dialect/LLHD.h
 llhdTimeAttrGetSeconds       # header: $CIRCT_INSTALL_PATH/include/circt-c/Dialect/LLHD.h
 llhdTimeAttrGetTimeUnit      # header: $CIRCT_INSTALL_PATH/include/circt-c/Dialect/LLHD.h
 llhdTimeTypeGet              # header: $CIRCT_INSTALL_PATH/include/circt-c/Dialect/LLHD.h

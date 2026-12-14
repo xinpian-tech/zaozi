@@ -260,8 +260,7 @@ object UIntSpec extends TestSuite:
           io.bool.dontCare()
           io.bits.dontCare()
       LeftShiftUInt.verilogTest(UIntSpecParameter(8))(
-        "wire [262:0] _GEN_1 = {255'h0, a} << b;",
-        "assign uint = _GEN_1[8:0];"
+        "assign uint = {1'h0, a} << b;"
       )
 
     test(">> int"):
