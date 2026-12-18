@@ -518,6 +518,38 @@ trait LTLImplicationIntrinsicApi extends HasOperation[LTLImplicationIntrinsic]:
     ): Value
 end LTLImplicationIntrinsicApi
 
+class LTLImpliesIntrinsic(val _operation: Operation)
+trait LTLImpliesIntrinsicApi extends HasOperation[LTLImpliesIntrinsic]:
+  def op(
+    lhs:      Value,
+    rhs:      Value,
+    location: Location
+  )(
+    using Arena,
+    Context
+  ):   LTLImpliesIntrinsic
+  extension (ref: LTLImpliesIntrinsic)
+    def result(
+      using Arena
+    ): Value
+end LTLImpliesIntrinsicApi
+
+class LTLIffIntrinsic(val _operation: Operation)
+trait LTLIffIntrinsicApi extends HasOperation[LTLIffIntrinsic]:
+  def op(
+    lhs:      Value,
+    rhs:      Value,
+    location: Location
+  )(
+    using Arena,
+    Context
+  ):   LTLIffIntrinsic
+  extension (ref: LTLIffIntrinsic)
+    def result(
+      using Arena
+    ): Value
+end LTLIffIntrinsicApi
+
 class LTLIntersectIntrinsic(val _operation: Operation)
 trait LTLIntersectIntrinsicApi extends HasOperation[LTLIntersectIntrinsic]:
   def op(
