@@ -56,9 +56,9 @@
 // HS-COVER: cover property
 
 // COMMON-LABEL: module IOMux_{{[0-9a-f]+}}(
-// COMMON: reg [1:0] [[PIN0:_GEN_[0-9]+(_layerCapture)?]];
+// COMMON: var logic [1:0] [[PIN0:_GEN_[0-9]+(_layerCapture)?]];
 // COMMON: wire [[RESET:_GEN[_0-9]*]] = ~resetN;
-// COMMON: reg [1:0] [[PIN1:_GEN_[0-9]+(_layerCapture)?]];
+// COMMON: var logic [1:0] [[PIN1:_GEN_[0-9]+(_layerCapture)?]];
 // COMMON: rsp_bits_read_0 = [[RESPONSE:_GEN_[0-9]+(_layerCapture)?]][{{[0-9]+}}];
 // W32: wordIndex_layerCapture == 14'h40;
 // W32: wordIndex_layerCapture == 14'h41;

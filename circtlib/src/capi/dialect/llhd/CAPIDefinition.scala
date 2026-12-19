@@ -27,7 +27,6 @@ end DialectApi
   * llhdAttrIsATimeAttr
   * llhdTimeAttrGet
   * llhdTimeAttrGetDelta
-  * llhdTimeAttrGetEpsilon
   * llhdTimeAttrGetSeconds
   * llhdTimeAttrGetTimeUnit
   * }}}
@@ -37,15 +36,13 @@ trait AttributeApi:
   def TimeAttrGet(
     timeUnit:    String,
     seconds:     BigInt,
-    delta:       BigInt,
-    epsilon:     BigInt
+    delta:       BigInt
   )(
     using arena: Arena,
     context:     Context
   ):                                                 Attribute
   extension (attribute: Attribute)
     def TimeAttrGetDelta():   BigInt
-    def TimeAttrGetEpsilon(): BigInt
     def TimeAttrGetSeconds(): BigInt
     def TimeAttrGetTimeUnit(
     )(
