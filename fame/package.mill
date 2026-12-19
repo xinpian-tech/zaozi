@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+package build.fame
+
+import mill._
+import mill.scalalib._
+import mill.scalalib.TestModule.Utest
+import mill.scalalib.scalafmt._
+
+import build.{circtlib, mlirlib, omlib, stdlib, syntheke, testlib, v, zaozi, ZaoziPublishModule, ZaoziScalaModule}
+
+object `package` extends ZaoziScalaModule with ScalafmtModule with ZaoziPublishModule { m =>
+  def scalaVersion = Task(v.scala)
+  def moduleDeps   = Seq(mlirlib, circtlib, omlib, zaozi, syntheke)
+  def mvnDeps      = Seq(v.oslib, v.upickle, v.sourcecode)
+
+  override def scalacOptions: T[Seq[String]] = Task(super.scalacOptions() ++ Seq("-experimental"))
+
+  override def forkArgs: T[Seq[String]] = Task(
+    super.forkArgs() ++ circtlib.forkArgs()
+  )
+
+  object example extends ZaoziScalaModule with ScalafmtModule {
+    def scalaVersion = Task(v.scala)
+    def moduleDeps   = Seq(m, stdlib, syntheke.zaoziBackend)
+    def mvnDeps      = Seq(v.oslib, v.upickle, v.mainargs, v.sourcecode)
+
+    override def scalacOptions: T[Seq[String]] = Task(super.scalacOptions() ++ Seq("-experimental"))
+
+    override def forkArgs: T[Seq[String]] = Task(
+      super.forkArgs() ++ circtlib.forkArgs()
+    )
+  }
+
+  object tests extends ScalaTests with ScalafmtModule with Utest {
+    def moduleDeps = Seq(m, testlib, syntheke.zaoziBackend)
+    def mvnDeps    = Seq(v.utest)
+
+    override def scalacOptions: T[Seq[String]] = Task(super.scalacOptions() ++ Seq("-experimental"))
+    override def forkArgs:      T[Seq[String]] = Task(super.forkArgs() ++ circtlib.forkArgs())
+  }
+}
