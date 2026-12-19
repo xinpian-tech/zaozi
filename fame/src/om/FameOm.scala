@@ -79,13 +79,16 @@ final case class FamePrintRecord(
     derives ReadWriter
 
 final case class FameTelemetrySlotRecord(
-  slotName:     String,
-  clockDomain:  String,
-  flitWidth:    Int,
-  codecOption:  String,
-  eventCount:   Int,
-  printCount:   Int,
-  printIdWidth: Int = 0)
+  slotName:         String,
+  clockDomain:      String,
+  flitWidth:        Int,
+  codecOption:      String,
+  eventCount:       Int,
+  printCount:       Int,
+  printIdWidth:     Int = 0,
+  printMultiBeat:   Boolean = false,
+  printHeadArgBits: Int = 0,
+  printContArgBits: Int = 0)
     derives ReadWriter
 
 final case class FameChannelRecord(
@@ -332,13 +335,19 @@ object FameOm:
       "in_eventCount",
       "in_printCount",
       "in_printIdWidth",
+      "in_printMultiBeat",
+      "in_printHeadArgBits",
+      "in_printContArgBits",
       "slotName",
       "clockDomain",
       "flitWidth",
       "codecOption",
       "eventCount",
       "printCount",
-      "printIdWidth"
+      "printIdWidth",
+      "printMultiBeat",
+      "printHeadArgBits",
+      "printContArgBits"
     ),
     ChannelClassName       -> Vector(
       "in_name",
@@ -539,7 +548,10 @@ object FameOm:
             codecOption = getStr(m(3)),
             eventCount = getInt(m(4)),
             printCount = getInt(m(5)),
-            printIdWidth = m.get(6).map(getInt).getOrElse(0)
+            printIdWidth = m.get(6).map(getInt).getOrElse(0),
+            printMultiBeat = m.get(7).exists(getBool),
+            printHeadArgBits = m.get(8).map(getInt).getOrElse(0),
+            printContArgBits = m.get(9).map(getInt).getOrElse(0)
           )
         ),
         channels = decodeList("channels")(m =>
@@ -857,13 +869,16 @@ object FameOm:
       "clockDomain"   -> PropFieldKind.Str
     )
     val slotSchema  = Seq(
-      "slotName"     -> PropFieldKind.Str,
-      "clockDomain"  -> PropFieldKind.Str,
-      "flitWidth"    -> PropFieldKind.IntVal,
-      "codecOption"  -> PropFieldKind.Str,
-      "eventCount"   -> PropFieldKind.IntVal,
-      "printCount"   -> PropFieldKind.IntVal,
-      "printIdWidth" -> PropFieldKind.IntVal
+      "slotName"         -> PropFieldKind.Str,
+      "clockDomain"      -> PropFieldKind.Str,
+      "flitWidth"        -> PropFieldKind.IntVal,
+      "codecOption"      -> PropFieldKind.Str,
+      "eventCount"       -> PropFieldKind.IntVal,
+      "printCount"       -> PropFieldKind.IntVal,
+      "printIdWidth"     -> PropFieldKind.IntVal,
+      "printMultiBeat"   -> PropFieldKind.BoolVal,
+      "printHeadArgBits" -> PropFieldKind.IntVal,
+      "printContArgBits" -> PropFieldKind.IntVal
     )
     val chSchema    = Seq(
       "name"        -> PropFieldKind.Str,
@@ -1088,7 +1103,10 @@ object FameOm:
             StrProp(s.codecOption),
             IntProp(s.eventCount),
             IntProp(s.printCount),
-            IntProp(s.printIdWidth)
+            IntProp(s.printIdWidth),
+            BoolProp(s.printMultiBeat),
+            IntProp(s.printHeadArgBits),
+            IntProp(s.printContArgBits)
           )
         ),
         loc
@@ -1262,7 +1280,10 @@ object FameOm:
           codecOption = m("codecOption").str,
           eventCount = m("eventCount").int.toInt,
           printCount = m("printCount").int.toInt,
-          printIdWidth = m.get("printIdWidth").map(_.int.toInt).getOrElse(0)
+          printIdWidth = m.get("printIdWidth").map(_.int.toInt).getOrElse(0),
+          printMultiBeat = m.get("printMultiBeat").exists(_.bool),
+          printHeadArgBits = m.get("printHeadArgBits").map(_.int.toInt).getOrElse(0),
+          printContArgBits = m.get("printContArgBits").map(_.int.toInt).getOrElse(0)
         )
       ),
       channels = listObjs("channels").map(m =>

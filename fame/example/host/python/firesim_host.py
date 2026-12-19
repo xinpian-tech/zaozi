@@ -72,8 +72,10 @@ REG_DMA_H2C_CMD        = 0xA0
 REG_DMA_C2H_CMD        = 0xA4
 REG_DMA_STATUS         = 0xA8
 REG_DMA_STATS          = 0xAC
+REG_TRANSPORT_CAPS     = 0xB0
 
-# 512-bit XDMA H2C / C2H DMA channel modes (`fame_ditdah32_bridge.sv`)
+# Configurable PCIe Gen3 x1/x2/x4/x8/x16 XDMA H2C / C2H DMA channel modes (`fame_ditdah32_bridge.sv`)
+PCIE_LANE_TO_DMA_WIDTH = {1: 64, 2: 64, 4: 128, 8: 256, 16: 512}
 DMA_H2C_ICAP        = 1
 DMA_H2C_MEM_RESTORE = 2
 DMA_H2C_DRAM_RX     = 3
@@ -342,10 +344,11 @@ class SimIf(abc.ABC):
 
 
 class XdmaSimIf(SimIf):
-    """Strict 512-bit PCIe Gen3 x16 XDMA H2C/C2H DMA transport (`/dev/xdma0_h2c_0`, `/dev/xdma0_c2h_0`, `/dev/xdma0_user`).
+    """Configurable PCIe Gen3 x1/x2/x4/x8/x16 XDMA H2C/C2H DMA transport (`/dev/xdma0_h2c_0`, `/dev/xdma0_c2h_0`, `/dev/xdma0_user`).
 
     AXI-Lite BAR0 (`/dev/xdma0_user`) is used ONLY for control/status/DMA doorbells;
-    ALL bulk data paths (DRAM, UART, Telemetry, FameMemDrain/Restore, ICAPE3) strictly use 512-bit DMA!
+    ALL bulk data paths (DRAM, UART, Telemetry, FameMemDrain/Restore, ICAPE3) strictly use AXI-Stream DMA
+    with beat width auto-detected from `REG_TRANSPORT_CAPS` (`0xB0`: 64/128/256/512-bit)!
     """
 
     def __init__(
@@ -354,6 +357,8 @@ class XdmaSimIf(SimIf):
         h2c_dev: str = "/dev/xdma0_h2c_0",
         c2h_dev: str = "/dev/xdma0_c2h_0",
         base_offset: int = 0,
+        pcie_lanes: Optional[int] = None,
+        dma_data_width: Optional[int] = None,
     ) -> None:
         self.device = device
         self.h2c_dev = h2c_dev
@@ -362,6 +367,39 @@ class XdmaSimIf(SimIf):
         self.fd = os.open(device, os.O_RDWR | os.O_SYNC)
         self.fd_h2c = os.open(h2c_dev, os.O_WRONLY)
         self.fd_c2h = os.open(c2h_dev, os.O_RDONLY)
+
+        # Auto-detect PCIe link lanes, AXI-Stream DMA beat width, and logical flit width from REG_TRANSPORT_CAPS (0xB0).
+        caps = self.read32(REG_TRANSPORT_CAPS)
+        if caps in (0, 0xDEADBEEF):
+            hw_lanes, hw_dma_w, hw_flit_w = 16, 512, 64
+        else:
+            hw_lanes = caps & 0xFF
+            hw_dma_w = (caps >> 8) & 0xFFFF
+            hw_flit_w = (caps >> 24) & 0xFF
+            if hw_dma_w not in (64, 128, 256, 512):
+                hw_lanes, hw_dma_w, hw_flit_w = 16, 512, 64
+
+        if pcie_lanes is not None:
+            if pcie_lanes not in PCIE_LANE_TO_DMA_WIDTH:
+                raise ValueError(f"Unsupported --pcie-lanes={pcie_lanes}; expected one of 1, 2, 4, 8, 16")
+            self.pcie_lanes = pcie_lanes
+            self.dma_data_width = dma_data_width or PCIE_LANE_TO_DMA_WIDTH[pcie_lanes]
+        else:
+            self.pcie_lanes = hw_lanes
+            self.dma_data_width = dma_data_width or hw_dma_w
+
+        if self.dma_data_width not in (64, 128, 256, 512):
+            raise ValueError(f"Unsupported DMA data width {self.dma_data_width}; expected 64, 128, 256, or 512")
+
+        self.flit_width = hw_flit_w if hw_flit_w >= 32 else 64
+        self.dma_beat_bytes = self.dma_data_width // 8
+        self.u64_per_beat = self.dma_data_width // 64
+        self.u32_per_beat = self.dma_data_width // 32
+        print(
+            f"[XdmaSimIf] Transport caps=0x{caps:08x}: PCIe Gen3 x{self.pcie_lanes}, "
+            f"DMA={self.dma_data_width}-bit ({self.dma_beat_bytes}B/beat, {self.u64_per_beat} flits/beat), "
+            f"flit={self.flit_width}-bit"
+        )
 
     def read32(self, addr: int) -> int:
         raw = os.pread(self.fd, 4, self.base_offset + addr)
@@ -384,7 +422,7 @@ class XdmaSimIf(SimIf):
         raise TimeoutError(f"XDMA engine busy timeout (status=0x{self.read32(REG_DMA_STATUS):x}, mask=0x{mask:x})")
 
     def _dma_h2c_bytes(self, mode: int, count: int, payload: bytes) -> None:
-        pad = (-len(payload)) % 64
+        pad = (-len(payload)) % self.dma_beat_bytes
         buf = payload + (b"\x00" * pad) if pad else payload
         self.write32(REG_DMA_H2C_CMD, ((count & 0xFFFFFF) << 8) | (mode & 0xF))
         mv = memoryview(buf)
@@ -397,7 +435,7 @@ class XdmaSimIf(SimIf):
         self._wait_dma_idle(0x0F)
 
     def _dma_c2h_bytes(self, mode: int, count: int, n_beats: int) -> bytes:
-        n_bytes = n_beats * 64
+        n_bytes = n_beats * self.dma_beat_bytes
         self.write32(REG_DMA_C2H_CMD, ((count & 0xFFFFFF) << 8) | (mode & 0xF))
         chunks: List[bytes] = []
         rem = n_bytes
@@ -419,7 +457,7 @@ class XdmaSimIf(SimIf):
     def _dma_c2h_u64(self, mode: int, count: int) -> List[int]:
         if count <= 0:
             return []
-        beats = (count + 7) // 8
+        beats = (count + self.u64_per_beat - 1) // self.u64_per_beat
         raw = self._dma_c2h_bytes(mode, count, beats)
         return list(struct.unpack_from(f"<{count}Q", raw, 0))
 
@@ -433,7 +471,7 @@ class XdmaSimIf(SimIf):
     def _dma_c2h_u32(self, mode: int, count: int) -> List[int]:
         if count <= 0:
             return []
-        beats = (count + 15) // 16
+        beats = (count + self.u32_per_beat - 1) // self.u32_per_beat
         raw = self._dma_c2h_bytes(mode, count, beats)
         return list(struct.unpack_from(f"<{count}I", raw, 0))
 
@@ -1049,11 +1087,16 @@ class DramBridge:
 
 
 # ---------------------------------------------------------------------------
-# OM-Driven Telemetry Decoder (`ZeroSkipRleCodec`)
-# Flit layout (W = 64):
+# OM-Driven Telemetry Decoder (`ZeroSkipRleCodec`, single-beat & multi-beat)
+# Flit layout (W = 64, payloadW = 46):
 #   [63:62] kind: 00 = IdleSync, 01 = Assert/LtlAssert, 10 = Cover, 11 = Print
 #   [61:46] delta_cycles (16-bit zero-skip delta since previous flit)
-#   [45:0]  payload (Assert/Cover bitmask, or Print: [45:35] printId + [34:0] packed arg bits)
+#   [45:0]  payload:
+#     - Assert/Cover: bitmask of active events
+#     - Print (single-beat, printMultiBeat=False): [45:46-idW] printId + [45-idW:0] packed arg bits
+#     - Print (multi-beat, printMultiBeat=True):
+#         Header (isCont=0): [0][isLast][printId : idW][args_lo : headArgBits]
+#         Cont   (isCont=1): [1][isLast][args_chunk : contArgBits] (LSB-first)
 # ---------------------------------------------------------------------------
 class TelemetryDriver:
     def __init__(self, om_path: Path, print_trace: bool = False) -> None:
@@ -1068,41 +1111,114 @@ class TelemetryDriver:
                 self.assert_labels.append(ev["label"])
         self.prints: Dict[int, dict] = {p["id"]: p for p in self.om.get("prints", [])}
 
+        slots = self.om.get("telemetrySlots", [])
+        slot0 = slots[0] if slots else {}
+        self.flit_width = int(slot0.get("flitWidth", 64))
+        self.payload_width = max(1, self.flit_width - 18)
+        self.print_id_width = int(slot0.get("printIdWidth", 11))
+        self.print_multi_beat = bool(slot0.get("printMultiBeat", False))
+        self.print_head_arg_bits = int(
+            slot0.get(
+                "printHeadArgBits",
+                (self.payload_width - 2 - self.print_id_width)
+                if self.print_multi_beat
+                else (self.payload_width - self.print_id_width),
+            )
+        )
+        self.print_cont_arg_bits = int(
+            slot0.get("printContArgBits", (self.payload_width - 2) if self.print_multi_beat else 0)
+        )
+
         self.total_flits = 0
         self.idle_syncs = 0
         self.assert_failures: List[Tuple[int, str]] = []
         self.cover_hits: Dict[str, int] = {}
         self.retired_pcs: List[int] = []
+        self.decoded_prints: List[Tuple[int, int, int]] = []  # (cycle, print_id, packed_args_int)
         self.print_count = 0
         self._reconstructed_cycle = 0
 
+        # Multi-beat print reassembly state
+        self._in_multi_print = False
+        self._cur_print_id = 0
+        self._cur_print_cycle = 0
+        self._cur_print_bits = 0
+        self._cur_print_shift = 0
+
+    def _finish_print(self, pid: int, cyc: int, packed_args: int) -> None:
+        self.print_count += 1
+        self.decoded_prints.append((cyc, pid, packed_args))
+        pc = packed_args & 0xFFFFFFFF
+        self.retired_pcs.append(pc)
+        if self.print_trace:
+            pinfo = self.prints.get(pid)
+            fmt = pinfo["formatString"].strip() if pinfo else "retire pc=0x%08x"
+            arg_widths = pinfo.get("argWidths", []) if pinfo else []
+            if arg_widths:
+                vals: List[int] = []
+                shift = 0
+                for w in arg_widths:
+                    bw = max(1, int(w))
+                    vals.append((packed_args >> shift) & ((1 << bw) - 1))
+                    shift += bw
+                try:
+                    rendered = fmt % (tuple(vals) if len(vals) > 1 else vals[0])
+                except TypeError:
+                    rendered = f"{fmt} args={[hex(v) for v in vals]}"
+            else:
+                try:
+                    rendered = fmt % pc
+                except TypeError:
+                    rendered = f"{fmt} (0x{packed_args:x})"
+            print(f"[Trace cyc={cyc}] {rendered}")
+
     def consume_flit(self, flit: int) -> None:
         self.total_flits += 1
-        kind = (flit >> 62) & 0x3
-        delta = (flit >> 46) & 0xFFFF
-        payload = flit & ((1 << 46) - 1)
+        kind = (flit >> (self.flit_width - 2)) & 0x3
+        delta = (flit >> self.payload_width) & 0xFFFF
+        payload = flit & ((1 << self.payload_width) - 1)
         self._reconstructed_cycle += delta + 1
 
         if kind == 0:
             self.idle_syncs += 1
         elif kind == 1:
-            for i, label in enumerate(self.assert_labels[:46]):
+            for i, label in enumerate(self.assert_labels[: self.payload_width]):
                 if (payload >> i) & 1:
                     self.assert_failures.append((self._reconstructed_cycle, label))
                     print(f"[Telemetry] ASSERT FAILED: cyc={self._reconstructed_cycle} label={label} (mask=0x{payload:x})")
         elif kind == 2:
-            for i, label in enumerate(self.cover_labels[:46]):
+            for i, label in enumerate(self.cover_labels[: self.payload_width]):
                 if (payload >> i) & 1:
                     self.cover_hits[label] = self.cover_hits.get(label, 0) + 1
         elif kind == 3:
-            self.print_count += 1
-            pid = (payload >> 35) & 0x7FF
-            pc = payload & 0xFFFFFFFF
-            self.retired_pcs.append(pc)
-            if self.print_trace:
-                pinfo = self.prints.get(pid)
-                fmt = pinfo["formatString"].strip() if pinfo else "retire pc=0x%08x"
-                print(f"[Trace cyc={self._reconstructed_cycle}] {fmt % pc}")
+            if not self.print_multi_beat:
+                pid = (payload >> self.print_head_arg_bits) & ((1 << self.print_id_width) - 1)
+                args_val = payload & ((1 << self.print_head_arg_bits) - 1)
+                self._finish_print(pid, self._reconstructed_cycle, args_val)
+            else:
+                is_cont = ((payload >> (self.payload_width - 1)) & 1) != 0
+                is_last = ((payload >> (self.payload_width - 2)) & 1) != 0
+                if not is_cont:
+                    pid = (payload >> self.print_head_arg_bits) & ((1 << self.print_id_width) - 1)
+                    head_bits = payload & ((1 << self.print_head_arg_bits) - 1)
+                    self._cur_print_id = pid
+                    self._cur_print_cycle = self._reconstructed_cycle
+                    self._cur_print_bits = head_bits
+                    self._cur_print_shift = self.print_head_arg_bits
+                    self._in_multi_print = not is_last
+                    if is_last:
+                        self._finish_print(self._cur_print_id, self._cur_print_cycle, self._cur_print_bits)
+                        self._cur_print_bits = 0
+                        self._cur_print_shift = 0
+                elif self._in_multi_print:
+                    chunk = payload & ((1 << self.print_cont_arg_bits) - 1)
+                    self._cur_print_bits |= chunk << self._cur_print_shift
+                    self._cur_print_shift += self.print_cont_arg_bits
+                    if is_last:
+                        self._in_multi_print = False
+                        self._finish_print(self._cur_print_id, self._cur_print_cycle, self._cur_print_bits)
+                        self._cur_print_bits = 0
+                        self._cur_print_shift = 0
 
     def to_dict(self) -> dict:
         return {
@@ -1111,8 +1227,14 @@ class TelemetryDriver:
             "assert_failures": [[c, lbl] for c, lbl in self.assert_failures],
             "cover_hits": dict(self.cover_hits),
             "retired_pcs": list(self.retired_pcs),
+            "decoded_prints": [[c, pid, f"0x{val:x}"] for c, pid, val in self.decoded_prints],
             "print_count": self.print_count,
             "reconstructed_cycle": self._reconstructed_cycle,
+            "in_multi_print": self._in_multi_print,
+            "cur_print_id": self._cur_print_id,
+            "cur_print_cycle": self._cur_print_cycle,
+            "cur_print_bits": f"0x{self._cur_print_bits:x}",
+            "cur_print_shift": self._cur_print_shift,
         }
 
     def from_dict(self, d: dict) -> None:
@@ -1121,8 +1243,18 @@ class TelemetryDriver:
         self.assert_failures = [(int(c), str(lbl)) for c, lbl in d.get("assert_failures", [])]
         self.cover_hits = {str(k): int(v) for k, v in d.get("cover_hits", {}).items()}
         self.retired_pcs = [int(x) for x in d.get("retired_pcs", [])]
+        self.decoded_prints = [
+            (int(c), int(pid), int(val, 16) if isinstance(val, str) else int(val))
+            for c, pid, val in d.get("decoded_prints", [])
+        ]
         self.print_count = int(d.get("print_count", 0))
         self._reconstructed_cycle = int(d.get("reconstructed_cycle", 0))
+        self._in_multi_print = bool(d.get("in_multi_print", False))
+        self._cur_print_id = int(d.get("cur_print_id", 0))
+        self._cur_print_cycle = int(d.get("cur_print_cycle", 0))
+        bits_raw = d.get("cur_print_bits", "0x0")
+        self._cur_print_bits = int(bits_raw, 16) if isinstance(bits_raw, str) else int(bits_raw)
+        self._cur_print_shift = int(d.get("cur_print_shift", 0))
 
 
 # ---------------------------------------------------------------------------
@@ -1182,6 +1314,20 @@ def main() -> int:
     ap.add_argument("--xdma-dev", default="/dev/xdma0_user")
     ap.add_argument("--h2c-dev", default="/dev/xdma0_h2c_0")
     ap.add_argument("--c2h-dev", default="/dev/xdma0_c2h_0")
+    ap.add_argument(
+        "--pcie-lanes",
+        type=int,
+        choices=[1, 2, 4, 8, 16],
+        default=None,
+        help="Optional override for PCIe Gen3 link width (1, 2, 4, 8, 16); auto-detected from REG_TRANSPORT_CAPS by default",
+    )
+    ap.add_argument(
+        "--dma-width",
+        type=int,
+        choices=[64, 128, 256, 512],
+        default=None,
+        help="Optional override for XDMA AXI-Stream beat width in bits (64, 128, 256, 512); auto-detected by default",
+    )
     ap.add_argument(
         "--vivado-cmd",
         default=os.environ.get("FAME_VIVADO_CMD", "vivado -mode tcl -nolog -nojournal"),
@@ -1256,7 +1402,13 @@ def main() -> int:
           f"{len(tel.cover_labels)} covers, {len(tel.prints)} prints")
 
     if args.backend == "xdma":
-        simif: SimIf = XdmaSimIf(args.xdma_dev, h2c_dev=args.h2c_dev, c2h_dev=args.c2h_dev)
+        simif: SimIf = XdmaSimIf(
+            args.xdma_dev,
+            h2c_dev=args.h2c_dev,
+            c2h_dev=args.c2h_dev,
+            pcie_lanes=args.pcie_lanes,
+            dma_data_width=args.dma_width,
+        )
     else:
         simif = JtagAxiSimIf(
             vivado_cmd=args.vivado_cmd,

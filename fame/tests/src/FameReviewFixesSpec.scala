@@ -223,7 +223,7 @@ object FameReviewFixesSpec extends TestSuite:
             FameOm.writeToCircuit(circuit, snap.copy(dutName = "bad\u0000name"))
         finally mod.destroy()
 
-    test("R2. Cluster B/C: Fame1 prefix boundary, output Clock rejection, Telemetry printf truncation preflight"):
+    test("R2. Cluster B/C: Fame1 prefix boundary, output Clock rejection, Telemetry multi-beat printf serialization"):
       // #19: output Clock port & unlowered chirrtl.seqmem rejected by Fame1TransformPass preflight
       withContext:
         val outClkSrc =
@@ -242,28 +242,117 @@ object FameReviewFixesSpec extends TestSuite:
             )
         finally mod.destroy()
 
-      // #8: TelemetryEncoderPass preflight rejects printf arguments exceeding available flitWidth argSpace
-      withContext:
-        val bigPrintSrc =
-          """firrtl.circuit "BigPrintTop" {
-            |  firrtl.module @BigPrintTop(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>, in %big: !firrtl.uint<64>) {
-            |    "firrtl.printf"(%clock, %en, %big) {formatString = "big=%x\n", name = "p_big"} : (!firrtl.clock, !firrtl.uint<1>, !firrtl.uint<64>) -> ()
-            |  }
-            |}
-            |""".stripMargin
-        val mod         = parseMod(bigPrintSrc)
-        try
-          val err = intercept[Exception]:
-            GoldenGatePipeline.compileToVerilog(
+      // #8 + Multi-beat Flit Protocol: 64-bit & 128-bit printf serialize losslessly across Header + Continuation beats
+      def verifyMultiBeatPrint(argWidth: Int, testVal: BigInt, expectedBeats: Int): Unit =
+        withContext:
+          val bigPrintSrc =
+            s"""firrtl.circuit "BigPrintTop$argWidth" {
+               |  firrtl.module @BigPrintTop$argWidth(in %clock: !firrtl.clock, in %reset: !firrtl.uint<1>, in %en: !firrtl.uint<1>, in %big: !firrtl.uint<$argWidth>) {
+               |    "firrtl.printf"(%clock, %en, %big) {formatString = "big=%x\\n", name = "p_big"} : (!firrtl.clock, !firrtl.uint<1>, !firrtl.uint<$argWidth>) -> ()
+               |  }
+               |}
+               |""".stripMargin
+          val mod         = parseMod(bigPrintSrc)
+          try
+            val res  = GoldenGatePipeline.compileToVerilog(
               mod,
               GoldenGateConfig(
                 platform = TargetPlatform.Simulation,
                 defaultFlitWidth = 64,
                 fame1Transform = false,
+                enableStateSnapshot = true,
+                enableMemFreezeDrain = false,
+                enableIcapBridge = false
+              )
+            )
+            val slot = res.om.telemetrySlots.head
+            assert(slot.printMultiBeat)
+            assert(slot.printIdWidth == 11)
+            assert(slot.printHeadArgBits == 33)
+            assert(slot.printContArgBits == 44)
+
+            // Bit-simulate the emitted HW transition system directly to prove exact lossless multi-beat reassembly!
+            val ts     = res.rtlTs.get
+            val sim    = new BitSimEvaluator(ts)
+            val inMap  = ts.inputs.zipWithIndex.toMap
+            val outMap = ts.outputs.map(_._1).zipWithIndex.toMap
+            var state  = Array.tabulate(ts.states.size)(i => ts.states(i).initVal)
+
+            def mkInputs(rst: Boolean, en: Boolean, big: BigInt): Array[Boolean] =
+              val v = new Array[Boolean](ts.inputs.size)
+              inMap.get("reset[0]").foreach(i => v(i) = rst)
+              inMap.get("en[0]").foreach(i => v(i) = en)
+              inMap.get("telemetry_clock_ready[0]").foreach(i => v(i) = true)
+              inMap.get("telemetry_clock_token[0]").foreach(i => v(i) = true)
+              for b <- 0 until argWidth do inMap.get(s"big[$b]").foreach(i => v(i) = big.testBit(b))
+              v
+
+            def readFlit(out: Array[Boolean]): (Boolean, BigInt) =
+              val valid = outMap.get("telemetry_clock_valid[0]").exists(out(_))
+              var flit  = BigInt(0)
+              for b <- 0 until 64 do
+                if outMap.get(s"telemetry_clock_flit[$b]").exists(out(_)) then flit = flit.setBit(b)
+              (valid, flit)
+
+            // 1 cycle reset, then pulse en=1 with testVal for 1 cycle, then drain continuation beats
+            val (sRst, _) = sim.stepSingle(mkInputs(rst = true, en = false, BigInt(0)), state)
+            state = sRst
+            val beats     = scala.collection.mutable.ArrayBuffer.empty[BigInt]
+            for cyc <- 0 until (expectedBeats + 2) do
+              val (ns, out)    = sim.stepSingle(mkInputs(rst = false, en = (cyc == 0), testVal), state)
+              state = ns
+              val (vld, flitW) = readFlit(out)
+              if vld then beats += flitW
+
+            assert(beats.size == expectedBeats)
+            val payloadMask = (BigInt(1) << 46) - 1
+            val headMask    = (BigInt(1) << slot.printHeadArgBits) - 1
+            val contMask    = (BigInt(1) << slot.printContArgBits) - 1
+            var assembled   = BigInt(0)
+            var shift       = 0
+            for (flitW, idx) <- beats.zipWithIndex do
+              val kind   = ((flitW >> 62) & 0x3).toInt
+              val pay    = flitW & payloadMask
+              val isCont = pay.testBit(45)
+              val isLast = pay.testBit(44)
+              assert(kind == 3)
+              assert(isCont == (idx > 0))
+              assert(isLast == (idx == beats.size - 1))
+              if idx == 0 then
+                val pid = ((pay >> slot.printHeadArgBits) & ((1 << slot.printIdWidth) - 1)).toInt
+                assert(pid == 0)
+                assembled |= (pay & headMask)
+                shift = slot.printHeadArgBits
+              else
+                assembled |= ((pay & contMask) << shift)
+                shift += slot.printContArgBits
+            assert(assembled == testVal)
+          finally mod.destroy()
+
+      verifyMultiBeatPrint(64, BigInt("DEADBEEFCAFEBABE", 16), expectedBeats = 2)
+      verifyMultiBeatPrint(128, BigInt("0123456789ABCDEFDEADBEEFCAFEBABE", 16), expectedBeats = 4)
+
+      // Preflight still rejects impossible flit widths where payloadW < idW + 3
+      withContext:
+        val tinySrc =
+          """firrtl.circuit "TinyFlitPrintTop" {
+            |  firrtl.module @TinyFlitPrintTop(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>, in %big: !firrtl.uint<64>) {
+            |    "firrtl.printf"(%clock, %en, %big) {formatString = "big=%x\n", name = "p_big"} : (!firrtl.clock, !firrtl.uint<1>, !firrtl.uint<64>) -> ()
+            |  }
+            |}
+            |""".stripMargin
+        val mod     = parseMod(tinySrc)
+        try
+          intercept[Exception]:
+            GoldenGatePipeline.compileToVerilog(
+              mod,
+              GoldenGateConfig(
+                platform = TargetPlatform.Simulation,
+                defaultFlitWidth = 20,
+                fame1Transform = false,
                 enableStateSnapshot = false
               )
             )
-          assert(err.getMessage.contains("exceeding available argSpace") || err.getCause != null)
         finally mod.destroy()
 
     test(
@@ -598,4 +687,41 @@ object FameReviewFixesSpec extends TestSuite:
           ckptMissing,
           Map(far -> Array.fill(IcapFrameDecoder.UltraScalePlusFrameWords)(0))
         )
+
+    test("R7. Configurable PCIe Gen3 x1/x2/x4/x8/x16 XDMA transport layer & REG_TRANSPORT_CAPS"):
+      val allPresets = Vector(
+        (PcieLinkWidth.X1, 1, 64, 125),
+        (PcieLinkWidth.X2, 2, 64, 250),
+        (PcieLinkWidth.X4, 4, 128, 250),
+        (PcieLinkWidth.X8, 8, 256, 250),
+        (PcieLinkWidth.X16, 16, 512, 250)
+      )
+      for (preset, lanes, dmaWidth, clkMhz) <- allPresets do
+        assert(preset.lanes == lanes)
+        assert(preset.dmaDataWidth == dmaWidth)
+        assert(preset.axiClkMhz == clkMhz)
+        // Xilinx PG195 Gen3 (8 GT/s per lane) exact line-rate match: lanes * 8000 == dmaDataWidth * axiClkMhz
+        assert(lanes * 8000 == dmaWidth * clkMhz)
+        assert(PcieLinkWidth.fromLanes(lanes) == preset)
+        assert(PcieLinkWidth.parse(s"x$lanes") == preset)
+        assert(PcieLinkWidth.parse(s"X$lanes") == preset)
+        assert(PcieLinkWidth.parse(lanes.toString) == preset)
+
+        val cfg                       = FamePcieTransportConfig(linkWidth = preset, flitWidth = 64)
+        val caps                      = cfg.capsRegValue
+        val (decLanes, decDma, decFl) = FamePcieTransportConfig.decodeCapsReg(caps)
+        assert(decLanes == lanes)
+        assert(decDma == dmaWidth)
+        assert(decFl == 64)
+
+        val tcl = cfg.toVivadoTcl
+        assert(tcl.contains(s"set pcie_lanes         $lanes"))
+        assert(tcl.contains(s"set dma_data_width     $dmaWidth"))
+        assert(tcl.contains(s"set xdma_link_width    \"${preset.xdmaWidthStr}\""))
+        assert(tcl.contains(s"set xdma_axi_clk_mhz   $clkMhz"))
+
+      intercept[IllegalArgumentException]:
+        PcieLinkWidth.fromLanes(3)
+      intercept[IllegalArgumentException]:
+        PcieLinkWidth.parse("x32")
 end FameReviewFixesSpec
