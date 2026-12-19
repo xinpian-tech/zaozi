@@ -1,47 +1,56 @@
 // SPDX-License-Identifier: Apache-2.0
 // Syntheke + FireSim/Golden-Gate FAME-1 Host-Bridge Transport Adapter for Standalone DitDah32 RISC-V SoC (100 MHz)
-// Supports strict 512-bit XDMA AXI-Stream H2C/C2H DMA for ALL bulk data paths:
-//   - ICAPE3 full-speed 400 MB/s DMA writeback (WCFG) & readback (capture/static frames)
-//   - Freeze-Mode FameMemDrain / FameMemRestore DMA (8x 64-bit words / beat)
-//   - Syntheke DRAM / UART / Telemetry Slot bulk Flit DMA (8x 64-bit flits / beat)
-module fame_ditdah32_bridge (
-  input  wire         clk,
-  input  wire         rst_n,
-  input  wire         pcie_lnk_up,
+// Configurable PCIe Gen3 x1/x2/x4/x8/x16 XDMA AXI-Stream H2C/C2H DMA (`DMA_DATA_WIDTH` = 64/128/256/512):
+//   - ICAPE3 full-speed DMA writeback (WCFG) & readback (capture/static frames)
+//   - Freeze-Mode FameMemDrain / FameMemRestore DMA (`DMA_DATA_WIDTH/64` x 64-bit words / beat)
+//   - Syntheke DRAM / UART / Telemetry Slot bulk Flit DMA (`DMA_DATA_WIDTH/64` x 64-bit flits / beat)
+module fame_ditdah32_bridge #(
+  parameter integer PCIE_LANES     = 16,
+  parameter integer DMA_DATA_WIDTH = 512,
+  parameter integer FLIT_WIDTH     = 64
+) (
+  input  wire                        clk,
+  input  wire                        rst_n,
+  input  wire                        pcie_lnk_up,
 
   // AXI4-Lite Slave interface (32-bit control/status/doorbell only; BAR0 or optional JTAG-AXI)
-  input  wire [15:0]  s_axil_awaddr,
-  input  wire         s_axil_awvalid,
-  output reg          s_axil_awready,
-  input  wire [31:0]  s_axil_wdata,
-  input  wire [3:0]   s_axil_wstrb,
-  input  wire         s_axil_wvalid,
-  output reg          s_axil_wready,
-  output reg  [1:0]   s_axil_bresp,
-  output reg          s_axil_bvalid,
-  input  wire         s_axil_bready,
-  input  wire [15:0]  s_axil_araddr,
-  input  wire         s_axil_arvalid,
-  output reg          s_axil_arready,
-  output reg  [31:0]  s_axil_rdata,
-  output reg  [1:0]   s_axil_rresp,
-  output reg          s_axil_rvalid,
-  input  wire         s_axil_rready,
+  input  wire [15:0]                 s_axil_awaddr,
+  input  wire                        s_axil_awvalid,
+  output reg                         s_axil_awready,
+  input  wire [31:0]                 s_axil_wdata,
+  input  wire [3:0]                  s_axil_wstrb,
+  input  wire                        s_axil_wvalid,
+  output reg                         s_axil_wready,
+  output reg  [1:0]                  s_axil_bresp,
+  output reg                         s_axil_bvalid,
+  input  wire                        s_axil_bready,
+  input  wire [15:0]                 s_axil_araddr,
+  input  wire                        s_axil_arvalid,
+  output reg                         s_axil_arready,
+  output reg  [31:0]                 s_axil_rdata,
+  output reg  [1:0]                  s_axil_rresp,
+  output reg                         s_axil_rvalid,
+  input  wire                        s_axil_rready,
 
-  // XDMA 512-bit AXI-Stream H2C (Host -> FPGA DMA, 100 MHz host_clk)
-  input  wire [511:0] s_axis_h2c_tdata,
-  input  wire [63:0]  s_axis_h2c_tkeep,
-  input  wire         s_axis_h2c_tlast,
-  input  wire         s_axis_h2c_tvalid,
-  output wire         s_axis_h2c_tready,
+  // Configurable XDMA AXI-Stream H2C (Host -> FPGA DMA, 100 MHz host_clk)
+  input  wire [DMA_DATA_WIDTH-1:0]   s_axis_h2c_tdata,
+  input  wire [DMA_DATA_WIDTH/8-1:0] s_axis_h2c_tkeep,
+  input  wire                        s_axis_h2c_tlast,
+  input  wire                        s_axis_h2c_tvalid,
+  output wire                        s_axis_h2c_tready,
 
-  // XDMA 512-bit AXI-Stream C2H (FPGA -> Host DMA, 100 MHz host_clk)
-  output reg  [511:0] m_axis_c2h_tdata,
-  output reg  [63:0]  m_axis_c2h_tkeep,
-  output reg          m_axis_c2h_tlast,
-  output reg          m_axis_c2h_tvalid,
-  input  wire         m_axis_c2h_tready
+  // Configurable XDMA AXI-Stream C2H (FPGA -> Host DMA, 100 MHz host_clk)
+  output reg  [DMA_DATA_WIDTH-1:0]   m_axis_c2h_tdata,
+  output reg  [DMA_DATA_WIDTH/8-1:0] m_axis_c2h_tkeep,
+  output reg                         m_axis_c2h_tlast,
+  output reg                         m_axis_c2h_tvalid,
+  input  wire                        m_axis_c2h_tready
 );
+  localparam integer DMA_KEEP_WIDTH   = DMA_DATA_WIDTH / 8;
+  localparam integer WORDS32_PER_BEAT = DMA_DATA_WIDTH / 32;
+  localparam integer WORDS64_PER_BEAT = DMA_DATA_WIDTH / 64;
+  localparam [3:0]   LAST_U32_IDX     = WORDS32_PER_BEAT - 1;
+  localparam [2:0]   LAST_U64_IDX     = WORDS64_PER_BEAT - 1;
 
   // ---------------------------------------------------------------------------
   // Control & Status Registers
@@ -189,25 +198,25 @@ module fame_ditdah32_bridge (
     C2H_DRAM_TX   = 4'd4,
     C2H_UART_TX   = 4'd5;
 
-  reg [3:0]   h2c_mode        = H2C_IDLE;
-  reg [23:0]  h2c_rem         = 24'd0;
-  reg [511:0] h2c_buf;
-  reg         h2c_buf_valid   = 1'b0;
-  reg [3:0]   h2c_idx         = 4'd0;
-  reg [1:0]   h2c_icap_phase  = 2'd0;
-  reg [2:0]   h2c_icap_gap    = 3'd0;
-  reg [7:0]   h2c_mem_addr    = 8'd0;
-  reg [15:0]  h2c_beats_total = 16'd0;
+  reg [3:0]                h2c_mode        = H2C_IDLE;
+  reg [23:0]               h2c_rem         = 24'd0;
+  reg [DMA_DATA_WIDTH-1:0] h2c_buf;
+  reg                      h2c_buf_valid   = 1'b0;
+  reg [3:0]                h2c_idx         = 4'd0;
+  reg [1:0]                h2c_icap_phase  = 2'd0;
+  reg [2:0]                h2c_icap_gap    = 3'd0;
+  reg [7:0]                h2c_mem_addr    = 8'd0;
+  reg [15:0]               h2c_beats_total = 16'd0;
 
-  reg [3:0]   c2h_mode        = C2H_IDLE;
-  reg [23:0]  c2h_rem         = 24'd0;
-  reg [511:0] c2h_buf;
-  reg [3:0]   c2h_idx         = 4'd0;
-  reg [1:0]   c2h_icap_phase  = 2'd0;
-  reg [2:0]   c2h_icap_gap    = 3'd0;
-  reg [1:0]   c2h_mem_phase   = 2'd0;
-  reg [7:0]   c2h_mem_addr    = 8'd0;
-  reg [15:0]  c2h_beats_total = 16'd0;
+  reg [3:0]                c2h_mode        = C2H_IDLE;
+  reg [23:0]               c2h_rem         = 24'd0;
+  reg [DMA_DATA_WIDTH-1:0] c2h_buf;
+  reg [3:0]                c2h_idx         = 4'd0;
+  reg [1:0]                c2h_icap_phase  = 2'd0;
+  reg [2:0]                c2h_icap_gap    = 3'd0;
+  reg [1:0]                c2h_mem_phase   = 2'd0;
+  reg [7:0]                c2h_mem_addr    = 8'd0;
+  reg [15:0]               c2h_beats_total = 16'd0;
 
   wire icap_dma_active = (h2c_mode == H2C_ICAP) || (c2h_mode == C2H_ICAP);
   wire icap_busy       = (icap_state != ICAP_IDLE) || icap_dma_active;
@@ -215,13 +224,17 @@ module fame_ditdah32_bridge (
   assign s_axis_h2c_tready = (h2c_mode != H2C_IDLE) && !h2c_buf_valid && (h2c_rem != 24'd0);
   wire c2h_out_blocked = m_axis_c2h_tvalid && !m_axis_c2h_tready;
 
-  // Exact partial-beat byte-enable helpers for 512-bit AXI-Stream C2H DMA (`tkeep`)
-  function automatic [63:0] c2h_keep_u32(input [3:0] last_idx);
-    c2h_keep_u32 = (last_idx == 4'd15) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << (({2'b00, last_idx} + 6'd1) << 2)) - 64'd1);
+  // Exact partial-beat byte-enable helpers for parameterized AXI-Stream C2H DMA (`tkeep`)
+  function automatic [DMA_KEEP_WIDTH-1:0] c2h_keep_u32(input [3:0] last_idx);
+    c2h_keep_u32 = (last_idx == LAST_U32_IDX)
+      ? {DMA_KEEP_WIDTH{1'b1}}
+      : (({{(DMA_KEEP_WIDTH-1){1'b0}}, 1'b1} << (({2'b00, last_idx} + 6'd1) << 2)) - {{(DMA_KEEP_WIDTH-1){1'b0}}, 1'b1});
   endfunction
 
-  function automatic [63:0] c2h_keep_u64(input [2:0] last_idx);
-    c2h_keep_u64 = (last_idx == 3'd7) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << (({3'b000, last_idx} + 6'd1) << 3)) - 64'd1);
+  function automatic [DMA_KEEP_WIDTH-1:0] c2h_keep_u64(input [2:0] last_idx);
+    c2h_keep_u64 = (last_idx == LAST_U64_IDX)
+      ? {DMA_KEEP_WIDTH{1'b1}}
+      : (({{(DMA_KEEP_WIDTH-1){1'b0}}, 1'b1} << (({3'b000, last_idx} + 6'd1) << 3)) - {{(DMA_KEEP_WIDTH-1){1'b0}}, 1'b1});
   endfunction
 
   // ---------------------------------------------------------------------------
@@ -348,7 +361,7 @@ module fame_ditdah32_bridge (
   wire [63:0] uart_tx_head = uart_tx_mem[uart_tx_rptr[5:0]];
   wire [63:0] tel_head     = tel_mem[tel_rptr[8:0]];
 
-  reg [511:0] c2h_next_beat;
+  reg [DMA_DATA_WIDTH-1:0] c2h_next_beat;
 
   always @(posedge clk) begin
     if (!rst_n) begin
@@ -392,7 +405,7 @@ module fame_ditdah32_bridge (
 
       h2c_mode           <= H2C_IDLE;
       h2c_rem            <= 24'd0;
-      h2c_buf            <= 512'd0;
+      h2c_buf            <= {DMA_DATA_WIDTH{1'b0}};
       h2c_buf_valid      <= 1'b0;
       h2c_idx            <= 4'd0;
       h2c_icap_phase     <= 2'd0;
@@ -402,7 +415,7 @@ module fame_ditdah32_bridge (
 
       c2h_mode           <= C2H_IDLE;
       c2h_rem            <= 24'd0;
-      c2h_buf            <= 512'd0;
+      c2h_buf            <= {DMA_DATA_WIDTH{1'b0}};
       c2h_idx            <= 4'd0;
       c2h_icap_phase     <= 2'd0;
       c2h_icap_gap       <= 3'd0;
@@ -410,8 +423,8 @@ module fame_ditdah32_bridge (
       c2h_mem_addr       <= 8'd0;
       c2h_beats_total    <= 16'd0;
 
-      m_axis_c2h_tdata   <= 512'd0;
-      m_axis_c2h_tkeep   <= 64'd0;
+      m_axis_c2h_tdata   <= {DMA_DATA_WIDTH{1'b0}};
+      m_axis_c2h_tkeep   <= {DMA_KEEP_WIDTH{1'b0}};
       m_axis_c2h_tlast   <= 1'b0;
       m_axis_c2h_tvalid  <= 1'b0;
 
@@ -497,7 +510,7 @@ module fame_ditdah32_bridge (
                   h2c_buf_valid  <= 1'b0;
                   h2c_icap_gap   <= 3'd3;
                   h2c_icap_phase <= 2'd3;
-                end else if (h2c_idx == 4'd15) begin
+                end else if (h2c_idx == LAST_U32_IDX) begin
                   h2c_buf_valid <= 1'b0;
                   h2c_idx       <= 4'd0;
                 end else begin
@@ -531,7 +544,7 @@ module fame_ditdah32_bridge (
             if (h2c_rem == 24'd1) begin
               h2c_buf_valid <= 1'b0;
               h2c_mode      <= H2C_IDLE;
-            end else if (h2c_idx[2:0] == 3'd7) begin
+            end else if (h2c_idx[2:0] == LAST_U64_IDX) begin
               h2c_buf_valid <= 1'b0;
               h2c_idx       <= 4'd0;
             end else begin
@@ -548,7 +561,7 @@ module fame_ditdah32_bridge (
             if (h2c_rem == 24'd1) begin
               h2c_buf_valid <= 1'b0;
               h2c_mode      <= H2C_IDLE;
-            end else if (h2c_idx[2:0] == 3'd7) begin
+            end else if (h2c_idx[2:0] == LAST_U64_IDX) begin
               h2c_buf_valid <= 1'b0;
               h2c_idx       <= 4'd0;
             end else begin
@@ -565,7 +578,7 @@ module fame_ditdah32_bridge (
             if (h2c_rem == 24'd1) begin
               h2c_buf_valid <= 1'b0;
               h2c_mode      <= H2C_IDLE;
-            end else if (h2c_idx[2:0] == 3'd7) begin
+            end else if (h2c_idx[2:0] == LAST_U64_IDX) begin
               h2c_buf_valid <= 1'b0;
               h2c_idx       <= 4'd0;
             end else begin
@@ -599,13 +612,13 @@ module fame_ditdah32_bridge (
                     c2h_next_beat = c2h_buf;
                     c2h_next_beat[c2h_idx * 32 +: 32] = icap_o_w;
                     c2h_rem <= c2h_rem - 24'd1;
-                    if (c2h_rem == 24'd1 || c2h_idx == 4'd15) begin
+                    if (c2h_rem == 24'd1 || c2h_idx == LAST_U32_IDX) begin
                       m_axis_c2h_tdata  <= c2h_next_beat;
                       m_axis_c2h_tkeep  <= c2h_keep_u32(c2h_idx);
                       m_axis_c2h_tlast  <= (c2h_rem == 24'd1);
                       m_axis_c2h_tvalid <= 1'b1;
                       c2h_beats_total   <= c2h_beats_total + 16'd1;
-                      c2h_buf           <= 512'd0;
+                      c2h_buf           <= {DMA_DATA_WIDTH{1'b0}};
                       c2h_idx           <= 4'd0;
                     end else begin
                       c2h_buf <= c2h_next_beat;
@@ -662,13 +675,13 @@ module fame_ditdah32_bridge (
                 c2h_next_beat[c2h_idx[2:0] * 64 +: 64] = mem_drain_data_w;
                 c2h_mem_addr <= c2h_mem_addr + 8'd1;
                 c2h_rem      <= c2h_rem - 24'd1;
-                if (c2h_rem == 24'd1 || c2h_idx[2:0] == 3'd7) begin
+                if (c2h_rem == 24'd1 || c2h_idx[2:0] == LAST_U64_IDX) begin
                   m_axis_c2h_tdata  <= c2h_next_beat;
                   m_axis_c2h_tkeep  <= c2h_keep_u64(c2h_idx[2:0]);
                   m_axis_c2h_tlast  <= (c2h_rem == 24'd1);
                   m_axis_c2h_tvalid <= 1'b1;
                   c2h_beats_total   <= c2h_beats_total + 16'd1;
-                  c2h_buf           <= 512'd0;
+                  c2h_buf           <= {DMA_DATA_WIDTH{1'b0}};
                   c2h_idx           <= 4'd0;
                 end else begin
                   c2h_buf <= c2h_next_beat;
@@ -692,13 +705,13 @@ module fame_ditdah32_bridge (
             c2h_next_beat[c2h_idx[2:0] * 64 +: 64] = tel_head;
             tel_rptr <= tel_rptr + 10'd1;
             c2h_rem  <= c2h_rem - 24'd1;
-            if (c2h_rem == 24'd1 || c2h_idx[2:0] == 3'd7) begin
+            if (c2h_rem == 24'd1 || c2h_idx[2:0] == LAST_U64_IDX) begin
               m_axis_c2h_tdata  <= c2h_next_beat;
               m_axis_c2h_tkeep  <= c2h_keep_u64(c2h_idx[2:0]);
               m_axis_c2h_tlast  <= (c2h_rem == 24'd1);
               m_axis_c2h_tvalid <= 1'b1;
               c2h_beats_total   <= c2h_beats_total + 16'd1;
-              c2h_buf           <= 512'd0;
+              c2h_buf           <= {DMA_DATA_WIDTH{1'b0}};
               c2h_idx           <= 4'd0;
             end else begin
               c2h_buf <= c2h_next_beat;
@@ -714,13 +727,13 @@ module fame_ditdah32_bridge (
             c2h_next_beat[c2h_idx[2:0] * 64 +: 64] = dram_tx_head;
             dram_tx_rptr <= dram_tx_rptr + 7'd1;
             c2h_rem      <= c2h_rem - 24'd1;
-            if (c2h_rem == 24'd1 || c2h_idx[2:0] == 3'd7) begin
+            if (c2h_rem == 24'd1 || c2h_idx[2:0] == LAST_U64_IDX) begin
               m_axis_c2h_tdata  <= c2h_next_beat;
               m_axis_c2h_tkeep  <= c2h_keep_u64(c2h_idx[2:0]);
               m_axis_c2h_tlast  <= (c2h_rem == 24'd1);
               m_axis_c2h_tvalid <= 1'b1;
               c2h_beats_total   <= c2h_beats_total + 16'd1;
-              c2h_buf           <= 512'd0;
+              c2h_buf           <= {DMA_DATA_WIDTH{1'b0}};
               c2h_idx           <= 4'd0;
             end else begin
               c2h_buf <= c2h_next_beat;
@@ -736,13 +749,13 @@ module fame_ditdah32_bridge (
             c2h_next_beat[c2h_idx[2:0] * 64 +: 64] = uart_tx_head;
             uart_tx_rptr <= uart_tx_rptr + 7'd1;
             c2h_rem      <= c2h_rem - 24'd1;
-            if (c2h_rem == 24'd1 || c2h_idx[2:0] == 3'd7) begin
+            if (c2h_rem == 24'd1 || c2h_idx[2:0] == LAST_U64_IDX) begin
               m_axis_c2h_tdata  <= c2h_next_beat;
               m_axis_c2h_tkeep  <= c2h_keep_u64(c2h_idx[2:0]);
               m_axis_c2h_tlast  <= (c2h_rem == 24'd1);
               m_axis_c2h_tvalid <= 1'b1;
               c2h_beats_total   <= c2h_beats_total + 16'd1;
-              c2h_buf           <= 512'd0;
+              c2h_buf           <= {DMA_DATA_WIDTH{1'b0}};
               c2h_idx           <= 4'd0;
             end else begin
               c2h_buf <= c2h_next_beat;
@@ -981,7 +994,7 @@ module fame_ditdah32_bridge (
                   if (!icap_busy) begin
                     c2h_mode       <= C2H_ICAP;
                     c2h_rem        <= w_data_lat[31:8];
-                    c2h_buf        <= 512'd0;
+                    c2h_buf        <= {DMA_DATA_WIDTH{1'b0}};
                     c2h_idx        <= 4'd0;
                     c2h_icap_gap   <= 3'd3;
                     c2h_icap_phase <= 2'd1;
@@ -990,7 +1003,7 @@ module fame_ditdah32_bridge (
                 C2H_MEM_DRAIN: begin
                   c2h_mode      <= C2H_MEM_DRAIN;
                   c2h_rem       <= w_data_lat[31:8];
-                  c2h_buf       <= 512'd0;
+                  c2h_buf       <= {DMA_DATA_WIDTH{1'b0}};
                   c2h_idx       <= 4'd0;
                   c2h_mem_phase <= 2'd0;
                   c2h_mem_addr  <= mem_drain_addr_r;
@@ -998,19 +1011,19 @@ module fame_ditdah32_bridge (
                 C2H_TEL_DRAIN: begin
                   c2h_mode <= C2H_TEL_DRAIN;
                   c2h_rem  <= w_data_lat[31:8];
-                  c2h_buf  <= 512'd0;
+                  c2h_buf  <= {DMA_DATA_WIDTH{1'b0}};
                   c2h_idx  <= 4'd0;
                 end
                 C2H_DRAM_TX: begin
                   c2h_mode <= C2H_DRAM_TX;
                   c2h_rem  <= w_data_lat[31:8];
-                  c2h_buf  <= 512'd0;
+                  c2h_buf  <= {DMA_DATA_WIDTH{1'b0}};
                   c2h_idx  <= 4'd0;
                 end
                 C2H_UART_TX: begin
                   c2h_mode <= C2H_UART_TX;
                   c2h_rem  <= w_data_lat[31:8];
-                  c2h_buf  <= 512'd0;
+                  c2h_buf  <= {DMA_DATA_WIDTH{1'b0}};
                   c2h_idx  <= 4'd0;
                 end
                 default: ;
@@ -1078,6 +1091,7 @@ module fame_ditdah32_bridge (
           8'h90: s_axil_rdata <= {4'd0, icap_rd_cnt, icap_wr_cnt, 4'd0, icap_busy, icap_prerror_w, icap_prdone_w, icap_avail_w};
           8'hA8: s_axil_rdata <= {24'd0, c2h_mode, h2c_mode};
           8'hAC: s_axil_rdata <= {c2h_beats_total, h2c_beats_total};
+          8'hB0: s_axil_rdata <= {FLIT_WIDTH[7:0], DMA_DATA_WIDTH[15:0], PCIE_LANES[7:0]};
           default: s_axil_rdata <= 32'hDEAD_BEEF;
         endcase
       end else if (s_axil_rvalid && s_axil_rready) begin

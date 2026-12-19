@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-// Candelabra XCVU13P-FHGB2104-2-E Top-Level for Standalone DitDah32 RISC-V Core (XDMA Gen3 x16 + JTAG-AXI)
-module fame_ditdah32_top (
-  input  wire        sys_clk100m_p,
-  input  wire        sys_clk100m_n,
-  input  wire        sys_rst_n,
+// Candelabra XCVU13P-FHGB2104-2-E Top-Level for Standalone DitDah32 RISC-V Core
+// Configurable PCIe Gen3 x1/x2/x4/x8/x16 XDMA AXI-Stream Transport + JTAG-AXI
+module fame_ditdah32_top #(
+  parameter integer PCIE_LANES     = 16,
+  parameter integer DMA_DATA_WIDTH = 512
+) (
+  input  wire                  sys_clk100m_p,
+  input  wire                  sys_clk100m_n,
+  input  wire                  sys_rst_n,
 
-  input  wire        pcie_perstn,
-  input  wire        pcie_refclk_clk_p,
-  input  wire        pcie_refclk_clk_n,
-  input  wire [15:0] pcie_mgt_rxp,
-  input  wire [15:0] pcie_mgt_rxn,
-  output wire [15:0] pcie_mgt_txp,
-  output wire [15:0] pcie_mgt_txn
+  input  wire                  pcie_perstn,
+  input  wire                  pcie_refclk_clk_p,
+  input  wire                  pcie_refclk_clk_n,
+  input  wire [PCIE_LANES-1:0] pcie_mgt_rxp,
+  input  wire [PCIE_LANES-1:0] pcie_mgt_rxn,
+  output wire [PCIE_LANES-1:0] pcie_mgt_txp,
+  output wire [PCIE_LANES-1:0] pcie_mgt_txn
 );
+  localparam integer DMA_KEEP_WIDTH = DMA_DATA_WIDTH / 8;
 
   // 100 MHz Host Clock & Synchronized Reset (LMK03328 -> J28/J29, A30)
   wire sys_clk100m_ibuf;
@@ -51,16 +56,16 @@ module fame_ditdah32_top (
   wire        xdma_axil_bvalid, xdma_axil_bready, xdma_axil_arvalid, xdma_axil_arready;
   wire        xdma_axil_rvalid, xdma_axil_rready;
 
-  // 512-bit XDMA H2C & C2H AXI-Stream Channels (250 MHz xdma_aclk <-> 100 MHz host_clk via async AXIS CDC)
-  wire [511:0] xdma_h2c_tdata, xdma_c2h_tdata;
-  wire [63:0]  xdma_h2c_tkeep, xdma_c2h_tkeep;
-  wire         xdma_h2c_tlast, xdma_h2c_tvalid, xdma_h2c_tready;
-  wire         xdma_c2h_tlast, xdma_c2h_tvalid, xdma_c2h_tready;
+  // Configurable XDMA H2C & C2H AXI-Stream Channels (DMA_DATA_WIDTH = 64/128/256/512 via async AXIS CDC)
+  wire [DMA_DATA_WIDTH-1:0] xdma_h2c_tdata, xdma_c2h_tdata;
+  wire [DMA_KEEP_WIDTH-1:0] xdma_h2c_tkeep, xdma_c2h_tkeep;
+  wire                      xdma_h2c_tlast, xdma_h2c_tvalid, xdma_h2c_tready;
+  wire                      xdma_c2h_tlast, xdma_c2h_tvalid, xdma_c2h_tready;
 
-  wire [511:0] h_h2c_tdata, h_c2h_tdata;
-  wire [63:0]  h_h2c_tkeep, h_c2h_tkeep;
-  wire         h_h2c_tlast, h_h2c_tvalid, h_h2c_tready;
-  wire         h_c2h_tlast, h_c2h_tvalid, h_c2h_tready;
+  wire [DMA_DATA_WIDTH-1:0] h_h2c_tdata, h_c2h_tdata;
+  wire [DMA_KEEP_WIDTH-1:0] h_h2c_tkeep, h_c2h_tkeep;
+  wire                      h_h2c_tlast, h_h2c_tvalid, h_h2c_tready;
+  wire                      h_c2h_tlast, h_c2h_tvalid, h_c2h_tready;
 
   xdma_0 u_xdma (
     .sys_clk                  (pcie_refclk_div2),
@@ -244,7 +249,10 @@ module fame_ditdah32_top (
   assign jtag_rvalid    = rd_busy &&  rd_sel && br_rvalid;
   assign br_rready      = rd_busy && (rd_sel ? jtag_rready : pcie_h_rready);
 
-  fame_ditdah32_bridge u_bridge (
+  fame_ditdah32_bridge #(
+    .PCIE_LANES     (PCIE_LANES),
+    .DMA_DATA_WIDTH (DMA_DATA_WIDTH)
+  ) u_bridge (
     .clk               (host_clk),
     .rst_n             (host_rst_n),
     .pcie_lnk_up       (lnk_up_sync_r[1]),

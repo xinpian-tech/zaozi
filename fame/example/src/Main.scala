@@ -36,13 +36,17 @@ object Main:
   def main(args: Array[String]): Unit =
     args.headOption match
       case Some("emit") if args.length >= 3 =>
-        val platform = args(1).toLowerCase match
+        val platform  = args(1).toLowerCase match
           case "sim" | "simulation" => TargetPlatform.Simulation
           case "fpga" | "xilinx"    => TargetPlatform.XilinxFpga
           case other                => throw new IllegalArgumentException(s"Unknown platform '$other' (use sim|fpga)")
-        val outDir   = os.Path(args(2), os.pwd)
+        val outDir    = os.Path(args(2), os.pwd)
+        val pcieOpt   = args.indexOf("--pcie") match
+          case idx if idx >= 0 && idx + 1 < args.length => PcieLinkWidth.parse(args(idx + 1))
+          case _                                        => PcieLinkWidth.X16
+        val transport = FamePcieTransportConfig(linkWidth = pcieOpt)
         os.makeDir.all(outDir)
-        emitDesign(platform, outDir)
+        emitDesign(platform, outDir, transport)
 
       case Some("plan") if args.length >= 4 =>
         val omPath  = os.Path(args(1), os.pwd)
@@ -51,7 +55,8 @@ object Main:
         val om      = upickle.default.read[FameOmSnapshot](os.read(omPath))
         val entries = LogicAllocationParser.parse(os.read(llPath))
         val plan    = LogicAllocationParser.reconcile(om, entries, strictMode = false)
-        val cmds    = IcapFrameDecoder.buildCaptureCommandWords(plan)
+        val pkts    = IcapFrameDecoder.buildCapturePackets(plan)
+        val desync  = IcapFrameDecoder.buildCaptureDesyncWords()
         val payload = ujson.Obj(
           "llEntryCount"    -> entries.size,
           "coverageTotal"   -> plan.coverage.totalBits,
@@ -60,7 +65,15 @@ object Main:
           "farFrames"       -> plan.farFrames.map(f =>
             ujson.Obj("slr" -> f.slr, "far" -> f"0x${f.frameAddr}%08x", "farInt" -> f.frameAddr)
           ),
-          "cmdWordsHex"     -> cmds.map(w => f"0x${w}%08x"),
+          "capturePackets"  -> pkts.map(pkt =>
+            ujson.Obj(
+              "slr"           -> pkt.slr,
+              "far"           -> f"0x${pkt.frameAddr}%08x",
+              "readWordCount" -> pkt.readWordCount,
+              "cmdWordsHex"   -> pkt.cmdWords.map(w => f"0x$w%08x")
+            )
+          ),
+          "desyncWordsHex"  -> desync.map(w => f"0x$w%08x"),
           "plan"            -> upickle.default.writeJs(plan)
         )
         os.write.over(outPath, ujson.write(payload, indent = 2))
@@ -117,7 +130,11 @@ object Main:
         )
         sys.exit(1)
 
-  private def emitDesign(platform: TargetPlatform, outDir: os.Path): Unit =
+  private def emitDesign(
+    platform:  TargetPlatform,
+    outDir:    os.Path,
+    transport: FamePcieTransportConfig = FamePcieTransportConfig()
+  ): Unit =
     val dramProto = FameTokenFlitProtocol("Axi4LiteMem")
     val uartProto = FameTokenFlitProtocol("UartSerial")
     val p         = DitDah32FameParam(resetVector = 0x00000000, uartDivisor = 16, flitWidth = 64)
@@ -231,6 +248,8 @@ object Main:
         os.write.over(outDir / "DitDah32FameTop.sv", res.verilog)
         os.write.over(outDir / "fame_om.json", upickle.default.write(res.om, indent = 2))
         os.write.over(outDir / "fame_readback.xdc", res.xdc)
+        os.write.over(outDir / "fame_transport.json", upickle.default.write(transport, indent = 2) + "\n")
+        os.write.over(outDir / "fame_transport.tcl", transport.toVivadoTcl)
         res.rtlTs.foreach(ts => os.write.over(outDir / "fame_rtl_ts.json", upickle.default.write(ts)))
         if platform == TargetPlatform.Simulation then
           os.write.over(outDir / "AbstractClockGate.sv", Fame1TransformPass.abstractClockGateVerilog)

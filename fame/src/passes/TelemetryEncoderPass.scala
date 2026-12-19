@@ -248,7 +248,61 @@ object FameCompressionCodec:
 
       (anyPend, selPayload, ovfWire, wireGrant)
 
-  /** Emits a lossless latched print bank so prints are never dropped by simultaneous events or `ready == 0`. */
+  /** Print-channel flit layout shared between preflight, hardware synthesis, and OM emission.
+    *
+    *   - When all prints fit in a single flit (`totalArgW <= payloadW - idW`), `multiBeat = false` and each print
+    *     occupies 1 beat: `[id : idW][args : headArgBits]`.
+    *   - When any print exceeds `payloadW - idW`, `multiBeat = true` and EVERY print flit carries 2 framing bits in the
+    *     MSBs of `payload`:
+    *     - Header beat (`isCont = 0`): `[0][isLast][id : idW][args_lo : headArgBits]`
+    *     - Continuation beat (`isCont = 1`): `[1][isLast][args_chunk : contArgBits]` (LSB-first chunks)
+    */
+  final case class PrintFlitLayout(
+    idW:           Int,
+    multiBeat:     Boolean,
+    headArgBits:   Int,
+    contArgBits:   Int,
+    beatsPerPrint: Vector[Int])
+
+  private[passes] def computePrintLayout(
+    prints:   Vector[SignalExtractPass.SlotPrintInput],
+    payloadW: Int
+  ): PrintFlitLayout =
+    if prints.isEmpty then PrintFlitLayout(0, multiBeat = false, 0, 0, Vector.empty)
+    else
+      val maxPrintId     = prints.map(_.printId).maxOption.getOrElse(0)
+      val minIdBits      = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(1, maxPrintId)))
+      val idW            = math.max(math.min(16, math.max(1, payloadW / 4)), minIdBits)
+      val singleArgSpace = payloadW - idW
+      val argTotals      = prints.map(p => if p.argPortNames.isEmpty then 0 else p.argWidths.map(w => math.max(1, w)).sum)
+      val multiBeat      = argTotals.exists(_ > singleArgSpace)
+      if !multiBeat then
+        PrintFlitLayout(
+          idW = idW,
+          multiBeat = false,
+          headArgBits = math.max(0, singleArgSpace),
+          contArgBits = 0,
+          beatsPerPrint = Vector.fill(prints.size)(1)
+        )
+      else
+        val headArgBits = payloadW - 2 - idW
+        val contArgBits = payloadW - 2
+        val beats       = argTotals.map { tw =>
+          if headArgBits <= 0 || contArgBits <= 0 then 0
+          else if tw <= headArgBits then 1
+          else 1 + (tw - headArgBits + contArgBits - 1) / contArgBits
+        }
+        PrintFlitLayout(
+          idW = idW,
+          multiBeat = true,
+          headArgBits = headArgBits,
+          contArgBits = contArgBits,
+          beatsPerPrint = beats
+        )
+
+  /** Emits a lossless latched print bank (with automatic multi-beat framing for arbitrarily wide `printf` arguments) so
+    * prints are never dropped or truncated by simultaneous events, wide operands, or `ready == 0`.
+    */
   private[passes] def buildLatchedPrintBank(
     block:    Block,
     ns:       ModuleNamespace,
@@ -265,21 +319,154 @@ object FameCompressionCodec:
     Context
   ): (Value, Value, Value, Value => Unit) =
     val zero1 = FirrtlIrUtils.emitConstUInt(block, 1, 0, loc)
+    val one1  = FirrtlIrUtils.emitConstUInt(block, 1, 1, loc)
     val zeroP = FirrtlIrUtils.emitConstUInt(block, payloadW, 0, loc)
     if prints.isEmpty then (zero1, zeroP, zero1, (_: Value) => ())
     else
-      val maxPrintId = prints.map(_.printId).maxOption.getOrElse(0)
-      val minIdBits  = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(1, maxPrintId)))
-      val idW        = math.max(math.min(16, math.max(1, payloadW / 4)), minIdBits)
+      val layout = computePrintLayout(prints, payloadW)
+      val idW    = layout.idW
       require(
         idW <= payloadW,
-        s"TelemetryEncoderPass ($prefix): max printId $maxPrintId requires $minIdBits bits, exceeding payload width $payloadW"
+        s"TelemetryEncoderPass ($prefix): printId width $idW exceeds payload width $payloadW"
       )
-      val argSpace   = payloadW - idW
-      val pendEns    = prints.indices.toVector.map { i =>
-        FirrtlIrUtils.emitRegReset(
+
+      if !layout.multiBeat then
+        val argSpace = layout.headArgBits
+        val pendEns  = prints.indices.toVector.map { i =>
+          FirrtlIrUtils.emitRegReset(
+            block,
+            ns.newName(s"${prefix}_pr_pend_$i"),
+            1.getUInt,
+            clk,
+            rst,
+            zero1,
+            loc = loc,
+            resetType = RegResetType.AsyncReset
+          )
+        }
+        val pendPays = prints.indices.toVector.map { i =>
+          FirrtlIrUtils.emitRegReset(
+            block,
+            ns.newName(s"${prefix}_pr_pay_$i"),
+            payloadW.getUInt,
+            clk,
+            rst,
+            zeroP,
+            loc = loc,
+            resetType = RegResetType.AsyncReset
+          )
+        }
+        val newEns   = prints.map(p => FirrtlIrUtils.emitAnd(block, notRst, portMap(p.enPortName), loc))
+        val newPays  = prints.map { p =>
+          val idConst = FirrtlIrUtils.emitConstUInt(block, idW, p.printId, loc)
+          if argSpace <= 0 then fitWidth(block, idConst, payloadW, loc)
+          else
+            val argPack =
+              if p.argPortNames.isEmpty then FirrtlIrUtils.emitConstUInt(block, argSpace, 0, loc)
+              else
+                val uArgs  = p.argPortNames.map(pn => toUInt(block, portMap(pn), loc))
+                val rawCat = uArgs.tail.foldLeft(uArgs.head) { (acc, u) =>
+                  FirrtlIrUtils.emitCat(block, u, acc, loc)
+                }
+                fitWidth(block, rawCat, argSpace, loc)
+            fitWidth(block, FirrtlIrUtils.emitCat(block, idConst, argPack, loc), payloadW, loc)
+        }
+        val hasPend  = FirrtlIrUtils.emitOrAll(block, pendEns, loc)
+        val anyNew   = FirrtlIrUtils.emitOrAll(block, newEns, loc)
+        val anyPrint = FirrtlIrUtils.emitOr(block, hasPend, anyNew, loc)
+        val srcEns   = pendEns.zip(newEns).map { case (p, n) => FirrtlIrUtils.emitMux(block, hasPend, p, n, loc) }
+        val srcPays  = prints.indices.toVector.map { i =>
+          FirrtlIrUtils.emitMux(block, hasPend, pendPays(i), newPays(i), loc)
+        }
+        val selPay   = srcEns.zip(srcPays).init.foldRight(srcPays.last) { case ((en, pay), fb) =>
+          FirrtlIrUtils.emitMux(block, en, pay, fb, loc)
+        }
+
+        val printSelected = mutable.ArrayBuffer.empty[Value]
+        var earlierAny    = zero1
+        for en <- srcEns do
+          val sel = FirrtlIrUtils.emitAnd(block, en, FirrtlIrUtils.emitNot(block, earlierAny, loc), loc)
+          printSelected += sel
+          earlierAny = FirrtlIrUtils.emitOr(block, earlierAny, en, loc)
+
+        val ovfWire = FirrtlIrUtils.emitWire(block, ns.newName(s"${prefix}_pr_ovf"), 1.getUInt, loc)
+        val notHasP = FirrtlIrUtils.emitNot(block, hasPend, loc)
+        def wireGrant(grant: Value): Unit =
+          val ovfTerms = mutable.ArrayBuffer.empty[Value]
+          for i <- prints.indices do
+            val prGranted      = FirrtlIrUtils.emitAnd(block, grant, printSelected(i), loc)
+            val servedFromPend = FirrtlIrUtils.emitAnd(block, prGranted, hasPend, loc)
+            val servedFromNew  = FirrtlIrUtils.emitAnd(block, prGranted, notHasP, loc)
+            val p              = pendEns(i)
+            val n              = newEns(i)
+            val oldSurvives    = FirrtlIrUtils.emitAnd(block, p, FirrtlIrUtils.emitNot(block, servedFromPend, loc), loc)
+            val newUnserved    = FirrtlIrUtils.emitAnd(block, n, FirrtlIrUtils.emitNot(block, servedFromNew, loc), loc)
+            ovfTerms += FirrtlIrUtils.emitAnd(block, oldSurvives, newUnserved, loc)
+            val nextPend       = FirrtlIrUtils.emitOr(block, oldSurvives, newUnserved, loc)
+            val loadNew        = FirrtlIrUtils.emitAnd(block, newUnserved, FirrtlIrUtils.emitNot(block, oldSurvives, loc), loc)
+            val nextPay        = FirrtlIrUtils.emitMux(block, loadNew, newPays(i), pendPays(i), loc)
+            FirrtlIrUtils.emitConnect(block, p, nextPend, loc)
+            FirrtlIrUtils.emitConnect(block, pendPays(i), nextPay, loc)
+          FirrtlIrUtils.emitConnect(block, ovfWire, FirrtlIrUtils.emitOrAll(block, ovfTerms.toSeq, loc), loc)
+
+        (anyPrint, selPay, ovfWire, wireGrant)
+      else
+        // Multi-beat lossless Header + Continuation serializer:
+        //   Header beat (isCont=0): [0][isLast][printId : idW][args[headArgBits-1 : 0]]
+        //   Cont   beat (isCont=1): [1][isLast][remArgs[contArgBits-1 : 0]] (shifted right by contArgBits per beat)
+        val headArgBits = layout.headArgBits
+        val contArgBits = layout.contArgBits
+        require(
+          headArgBits >= 1 && contArgBits >= 1,
+          s"TelemetryEncoderPass ($prefix): multi-beat print requires payloadW >= idW + 3 (payloadW=$payloadW, idW=$idW)"
+        )
+        val beatsPerPr  = layout.beatsPerPrint
+        val maxBeats    = beatsPerPr.max
+        val beatIdxW    = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(1, maxBeats - 1)))
+        val zeroBeat    = FirrtlIrUtils.emitConstUInt(block, beatIdxW, 0, loc)
+        val oneBeat     = FirrtlIrUtils.emitConstUInt(block, beatIdxW, 1, loc)
+
+        val newEns     = prints.map(p => FirrtlIrUtils.emitAnd(block, notRst, portMap(p.enPortName), loc))
+        val newRawArgs = prints.map { p =>
+          if p.argPortNames.isEmpty then zero1
+          else
+            val uArgs = p.argPortNames.map(pn => toUInt(block, portMap(pn), loc))
+            uArgs.tail.foldLeft(uArgs.head)((acc, u) => FirrtlIrUtils.emitCat(block, u, acc, loc))
+        }
+        val argWidths  = newRawArgs.map(v => math.max(1, v.getType.getBitWidth(ignoreFlip = true).toInt))
+        val remMaxW    = math.max(1, argWidths.max - headArgBits)
+        val zeroRem    = FirrtlIrUtils.emitConstUInt(block, remMaxW, 0, loc)
+
+        val pendEns  = prints.indices.toVector.map { i =>
+          FirrtlIrUtils.emitRegReset(
+            block,
+            ns.newName(s"${prefix}_pr_pend_$i"),
+            1.getUInt,
+            clk,
+            rst,
+            zero1,
+            loc = loc,
+            resetType = RegResetType.AsyncReset
+          )
+        }
+        val pendArgs = prints.indices.toVector.map { i =>
+          val w = argWidths(i)
+          FirrtlIrUtils.emitRegReset(
+            block,
+            ns.newName(s"${prefix}_pr_args_$i"),
+            w.getUInt,
+            clk,
+            rst,
+            FirrtlIrUtils.emitConstUInt(block, w, 0, loc),
+            loc = loc,
+            resetType = RegResetType.AsyncReset
+          )
+        }
+
+        // Shared multi-beat continuation shift register & beat counter
+        val activeMulti  = FirrtlIrUtils.emitRegReset(
           block,
-          ns.newName(s"${prefix}_pr_pend_$i"),
+          ns.newName(s"${prefix}_pr_mb_active"),
           1.getUInt,
           clk,
           rst,
@@ -287,75 +474,166 @@ object FameCompressionCodec:
           loc = loc,
           resetType = RegResetType.AsyncReset
         )
-      }
-      val pendPays   = prints.indices.toVector.map { i =>
-        FirrtlIrUtils.emitRegReset(
+        val activeBeat   = FirrtlIrUtils.emitRegReset(
           block,
-          ns.newName(s"${prefix}_pr_pay_$i"),
-          payloadW.getUInt,
+          ns.newName(s"${prefix}_pr_mb_beat"),
+          beatIdxW.getUInt,
           clk,
           rst,
-          zeroP,
+          zeroBeat,
           loc = loc,
           resetType = RegResetType.AsyncReset
         )
-      }
-      val newEns     = prints.map(p => FirrtlIrUtils.emitAnd(block, notRst, portMap(p.enPortName), loc))
-      val newPays    = prints.map { p =>
-        val idConst = FirrtlIrUtils.emitConstUInt(block, idW, p.printId, loc)
-        if argSpace <= 0 then fitWidth(block, idConst, payloadW, loc)
-        else
-          val argPack =
-            if p.argPortNames.isEmpty then FirrtlIrUtils.emitConstUInt(block, argSpace, 0, loc)
+        val activeLastB  = FirrtlIrUtils.emitRegReset(
+          block,
+          ns.newName(s"${prefix}_pr_mb_last"),
+          beatIdxW.getUInt,
+          clk,
+          rst,
+          zeroBeat,
+          loc = loc,
+          resetType = RegResetType.AsyncReset
+        )
+        val activeRemArg = FirrtlIrUtils.emitRegReset(
+          block,
+          ns.newName(s"${prefix}_pr_mb_rem"),
+          remMaxW.getUInt,
+          clk,
+          rst,
+          zeroRem,
+          loc = loc,
+          resetType = RegResetType.AsyncReset
+        )
+
+        val hasPend    = FirrtlIrUtils.emitOrAll(block, pendEns, loc)
+        val anyNew     = FirrtlIrUtils.emitOrAll(block, newEns, loc)
+        val anyHdrCand = FirrtlIrUtils.emitOr(block, hasPend, anyNew, loc)
+        val anyPrint   = FirrtlIrUtils.emitOr(block, activeMulti, anyHdrCand, loc)
+
+        val srcEns  = pendEns.zip(newEns).map { case (p, n) => FirrtlIrUtils.emitMux(block, hasPend, p, n, loc) }
+        val srcArgs = prints.indices.toVector.map { i =>
+          FirrtlIrUtils.emitMux(block, hasPend, pendArgs(i), newRawArgs(i), loc)
+        }
+
+        val headPayloads = prints.indices.toVector.map { i =>
+          val isLastC   = if beatsPerPr(i) <= 1 then one1 else zero1
+          val idConst   = FirrtlIrUtils.emitConstUInt(block, idW, prints(i).printId, loc)
+          val headData  = fitWidth(block, srcArgs(i), headArgBits, loc)
+          val hdrPrefix = FirrtlIrUtils.emitCat(block, zero1, isLastC, loc)
+          fitWidth(
+            block,
+            FirrtlIrUtils.emitCat(block, FirrtlIrUtils.emitCat(block, hdrPrefix, idConst, loc), headData, loc),
+            payloadW,
+            loc
+          )
+        }
+        val remPayloads  = prints.indices.toVector.map { i =>
+          val w = argWidths(i)
+          if w <= headArgBits then zeroRem
+          else
+            val hiSlice = FirrtlIrUtils.emitBits(block, srcArgs(i), w - 1, headArgBits, loc)
+            fitWidth(block, hiSlice, remMaxW, loc)
+        }
+        val lastBeatVals = beatsPerPr.map(b => FirrtlIrUtils.emitConstUInt(block, beatIdxW, math.max(0, b - 1), loc))
+        val isMultiVals  = beatsPerPr.map(b => if b > 1 then one1 else zero1)
+
+        val selHeadPay  = srcEns.zip(headPayloads).init.foldRight(headPayloads.last) { case ((en, pay), fb) =>
+          FirrtlIrUtils.emitMux(block, en, pay, fb, loc)
+        }
+        val selRemArgs  = srcEns.zip(remPayloads).init.foldRight(remPayloads.last) { case ((en, rem), fb) =>
+          FirrtlIrUtils.emitMux(block, en, rem, fb, loc)
+        }
+        val selLastBeat = srcEns.zip(lastBeatVals).init.foldRight(lastBeatVals.last) { case ((en, lb), fb) =>
+          FirrtlIrUtils.emitMux(block, en, lb, fb, loc)
+        }
+        val selIsMulti  = srcEns.zip(isMultiVals).init.foldRight(isMultiVals.last) { case ((en, mb), fb) =>
+          FirrtlIrUtils.emitMux(block, en, mb, fb, loc)
+        }
+
+        val isContLast  = FirrtlIrUtils.emitEq(block, activeBeat, activeLastB, loc)
+        val contChunk   = fitWidth(block, activeRemArg, contArgBits, loc)
+        val contPayload = fitWidth(
+          block,
+          FirrtlIrUtils.emitCat(block, FirrtlIrUtils.emitCat(block, one1, isContLast, loc), contChunk, loc),
+          payloadW,
+          loc
+        )
+        val selPay      = FirrtlIrUtils.emitMux(block, activeMulti, contPayload, selHeadPay, loc)
+
+        val printSelected = mutable.ArrayBuffer.empty[Value]
+        var earlierAny    = zero1
+        for en <- srcEns do
+          val sel = FirrtlIrUtils.emitAnd(block, en, FirrtlIrUtils.emitNot(block, earlierAny, loc), loc)
+          printSelected += sel
+          earlierAny = FirrtlIrUtils.emitOr(block, earlierAny, en, loc)
+
+        val ovfWire = FirrtlIrUtils.emitWire(block, ns.newName(s"${prefix}_pr_ovf"), 1.getUInt, loc)
+        val notHasP = FirrtlIrUtils.emitNot(block, hasPend, loc)
+        val notAct  = FirrtlIrUtils.emitNot(block, activeMulti, loc)
+        def wireGrant(grant: Value): Unit =
+          val hdrGrant   = FirrtlIrUtils.emitAnd(block, grant, notAct, loc)
+          val contGrant  = FirrtlIrUtils.emitAnd(block, grant, activeMulti, loc)
+          val startMulti = FirrtlIrUtils.emitAnd(block, hdrGrant, selIsMulti, loc)
+          val finishCont = FirrtlIrUtils.emitAnd(block, contGrant, isContLast, loc)
+          val stepCont   = FirrtlIrUtils.emitAnd(block, contGrant, FirrtlIrUtils.emitNot(block, isContLast, loc), loc)
+
+          val nextActive = FirrtlIrUtils.emitMux(
+            block,
+            activeMulti,
+            FirrtlIrUtils.emitMux(block, finishCont, zero1, one1, loc),
+            startMulti,
+            loc
+          )
+          val beatIncRaw = FirrtlIrUtils.emitAdd(block, activeBeat, oneBeat, loc)
+          val beatInc    = FirrtlIrUtils.emitBits(block, beatIncRaw, beatIdxW - 1, 0, loc)
+          val nextBeat   = FirrtlIrUtils.emitMux(
+            block,
+            startMulti,
+            oneBeat,
+            FirrtlIrUtils.emitMux(
+              block,
+              finishCont,
+              zeroBeat,
+              FirrtlIrUtils.emitMux(block, stepCont, beatInc, activeBeat, loc),
+              loc
+            ),
+            loc
+          )
+          val nextLastB  = FirrtlIrUtils.emitMux(block, startMulti, selLastBeat, activeLastB, loc)
+          val shiftedRem =
+            if remMaxW <= contArgBits then zeroRem
             else
-              val uArgs  = p.argPortNames.map(pn => toUInt(block, portMap(pn), loc))
-              val rawCat = uArgs.tail.foldLeft(uArgs.head) { (acc, u) =>
-                FirrtlIrUtils.emitCat(block, u, acc, loc)
-              }
-              fitWidth(block, rawCat, argSpace, loc)
-          fitWidth(block, FirrtlIrUtils.emitCat(block, idConst, argPack, loc), payloadW, loc)
-      }
-      val hasPend    = FirrtlIrUtils.emitOrAll(block, pendEns, loc)
-      val anyNew     = FirrtlIrUtils.emitOrAll(block, newEns, loc)
-      val anyPrint   = FirrtlIrUtils.emitOr(block, hasPend, anyNew, loc)
-      val srcEns     = pendEns.zip(newEns).map { case (p, n) => FirrtlIrUtils.emitMux(block, hasPend, p, n, loc) }
-      val srcPays    = prints.indices.toVector.map { i =>
-        FirrtlIrUtils.emitMux(block, hasPend, pendPays(i), newPays(i), loc)
-      }
-      val selPay     = srcEns.zip(srcPays).init.foldRight(srcPays.last) { case ((en, pay), fb) =>
-        FirrtlIrUtils.emitMux(block, en, pay, fb, loc)
-      }
+              fitWidth(block, FirrtlIrUtils.emitBits(block, activeRemArg, remMaxW - 1, contArgBits, loc), remMaxW, loc)
+          val nextRemArg = FirrtlIrUtils.emitMux(
+            block,
+            startMulti,
+            selRemArgs,
+            FirrtlIrUtils.emitMux(block, stepCont, shiftedRem, activeRemArg, loc),
+            loc
+          )
+          FirrtlIrUtils.emitConnect(block, activeMulti, nextActive, loc)
+          FirrtlIrUtils.emitConnect(block, activeBeat, nextBeat, loc)
+          FirrtlIrUtils.emitConnect(block, activeLastB, nextLastB, loc)
+          FirrtlIrUtils.emitConnect(block, activeRemArg, nextRemArg, loc)
 
-      val printSelected = mutable.ArrayBuffer.empty[Value]
-      var earlierAny    = zero1
-      for en <- srcEns do
-        val sel = FirrtlIrUtils.emitAnd(block, en, FirrtlIrUtils.emitNot(block, earlierAny, loc), loc)
-        printSelected += sel
-        earlierAny = FirrtlIrUtils.emitOr(block, earlierAny, en, loc)
+          val ovfTerms = mutable.ArrayBuffer.empty[Value]
+          for i <- prints.indices do
+            val prGranted      = FirrtlIrUtils.emitAnd(block, hdrGrant, printSelected(i), loc)
+            val servedFromPend = FirrtlIrUtils.emitAnd(block, prGranted, hasPend, loc)
+            val servedFromNew  = FirrtlIrUtils.emitAnd(block, prGranted, notHasP, loc)
+            val p              = pendEns(i)
+            val n              = newEns(i)
+            val oldSurvives    = FirrtlIrUtils.emitAnd(block, p, FirrtlIrUtils.emitNot(block, servedFromPend, loc), loc)
+            val newUnserved    = FirrtlIrUtils.emitAnd(block, n, FirrtlIrUtils.emitNot(block, servedFromNew, loc), loc)
+            ovfTerms += FirrtlIrUtils.emitAnd(block, oldSurvives, newUnserved, loc)
+            val nextPend       = FirrtlIrUtils.emitOr(block, oldSurvives, newUnserved, loc)
+            val loadNew        = FirrtlIrUtils.emitAnd(block, newUnserved, FirrtlIrUtils.emitNot(block, oldSurvives, loc), loc)
+            val nextArgs       = FirrtlIrUtils.emitMux(block, loadNew, newRawArgs(i), pendArgs(i), loc)
+            FirrtlIrUtils.emitConnect(block, p, nextPend, loc)
+            FirrtlIrUtils.emitConnect(block, pendArgs(i), nextArgs, loc)
+          FirrtlIrUtils.emitConnect(block, ovfWire, FirrtlIrUtils.emitOrAll(block, ovfTerms.toSeq, loc), loc)
 
-      val ovfWire = FirrtlIrUtils.emitWire(block, ns.newName(s"${prefix}_pr_ovf"), 1.getUInt, loc)
-      val notHasP = FirrtlIrUtils.emitNot(block, hasPend, loc)
-      def wireGrant(grant: Value): Unit =
-        val ovfTerms = mutable.ArrayBuffer.empty[Value]
-        for i <- prints.indices do
-          val prGranted      = FirrtlIrUtils.emitAnd(block, grant, printSelected(i), loc)
-          val servedFromPend = FirrtlIrUtils.emitAnd(block, prGranted, hasPend, loc)
-          val servedFromNew  = FirrtlIrUtils.emitAnd(block, prGranted, notHasP, loc)
-          val p              = pendEns(i)
-          val n              = newEns(i)
-          val oldSurvives    = FirrtlIrUtils.emitAnd(block, p, FirrtlIrUtils.emitNot(block, servedFromPend, loc), loc)
-          val newUnserved    = FirrtlIrUtils.emitAnd(block, n, FirrtlIrUtils.emitNot(block, servedFromNew, loc), loc)
-          // Overflow ONLY if old pending print survives un-granted while a fresh print arrives on the same channel!
-          ovfTerms += FirrtlIrUtils.emitAnd(block, oldSurvives, newUnserved, loc)
-          val nextPend       = FirrtlIrUtils.emitOr(block, oldSurvives, newUnserved, loc)
-          // Preserve old pending payload if it survives; otherwise latch the fresh payload when `newUnserved == 1`!
-          val loadNew        = FirrtlIrUtils.emitAnd(block, newUnserved, FirrtlIrUtils.emitNot(block, oldSurvives, loc), loc)
-          val nextPay        = FirrtlIrUtils.emitMux(block, loadNew, newPays(i), pendPays(i), loc)
-          FirrtlIrUtils.emitConnect(block, p, nextPend, loc)
-          FirrtlIrUtils.emitConnect(block, pendPays(i), nextPay, loc)
-        FirrtlIrUtils.emitConnect(block, ovfWire, FirrtlIrUtils.emitOrAll(block, ovfTerms.toSeq, loc), loc)
-
-      (anyPrint, selPay, ovfWire, wireGrant)
+        (anyPrint, selPay, ovfWire, wireGrant)
 
   /** Emits a 0-cycle-bypass Ready-Valid stability hold stage so that once `valid == 1 && ready == 0`, the presented
     * `flit` stays 100% immutable until `ready == 1` even if higher-priority events arrive while stalled.
@@ -838,21 +1116,16 @@ final class TelemetryEncoderPass(
             s"TelemetryEncoderPass ($slotModName, ${codec.caseName}): ${evs.size} '$kind' events require $nChunks chunks, exceeding 8-bit chunk-index capacity (256)"
           )
         if manifest.prints.nonEmpty then
-          val maxPrintId = manifest.prints.map(_.printId).maxOption.getOrElse(0)
-          val idW        = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(1, maxPrintId)))
-          require(
-            idW <= payloadW,
-            s"TelemetryEncoderPass ($slotModName, ${codec.caseName}): max printId $maxPrintId requires $idW bits, exceeding payload width $payloadW"
-          )
-          val argSpace   = payloadW - idW
-          for p <- manifest.prints do
-            val totalArgW = p.argWidths.map(w => math.max(1, w)).sum
-            if totalArgW > argSpace then
-              throw new IllegalStateException(
-                s"TelemetryEncoderPass ($slotModName, ${codec.caseName}): printId ${p.printId} arguments require $totalArgW bits, " +
-                  s"exceeding available flit argument space $argSpace (flitWidth=${manifest.flitWidth}, header=18, idW=$idW); " +
-                  s"increase flitWidth to at least ${18 + idW + totalArgW} to avoid silent argument truncation"
-              )
+          val pLayout = FameCompressionCodec.computePrintLayout(manifest.prints, payloadW)
+          if pLayout.idW > payloadW then
+            throw new IllegalStateException(
+              s"TelemetryEncoderPass ($slotModName, ${codec.caseName}): printId width ${pLayout.idW} exceeds payload width $payloadW"
+            )
+          if pLayout.multiBeat && (pLayout.headArgBits < 1 || pLayout.contArgBits < 1) then
+            throw new IllegalStateException(
+              s"TelemetryEncoderPass ($slotModName, ${codec.caseName}): multi-beat printf framing requires flitWidth >= ${18 + pLayout.idW + 3} " +
+                s"(got flitWidth=${manifest.flitWidth}, payloadW=$payloadW, idW=${pLayout.idW})"
+            )
 
     val defCodec = defaultCodec.getOrElse(codecs.head)
     FirrtlIrUtils.ensureOption(circuit, FameCompressionCodec.OptionName, codecs.map(_.caseName))
@@ -940,11 +1213,7 @@ final class TelemetryEncoderPass(
         if dir == FirrtlDirection.In then FirrtlIrUtils.emitConnect(slotBody, instRes, slotArg, loc)
         else FirrtlIrUtils.emitConnect(slotBody, slotArg, instRes, loc)
 
-      val printIdW =
-        if manifest.prints.isEmpty then 0
-        else
-          val maxPrintId = manifest.prints.map(_.printId).maxOption.getOrElse(0)
-          math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(1, maxPrintId)))
+      val pLayout = FameCompressionCodec.computePrintLayout(manifest.prints, manifest.flitWidth - 18)
 
       slotRecords += FameTelemetrySlotRecord(
         slotName = slotName,
@@ -953,7 +1222,10 @@ final class TelemetryEncoderPass(
         codecOption = s"${FameCompressionCodec.OptionName}:${defCodec.caseName}",
         eventCount = manifest.events.size,
         printCount = manifest.prints.size,
-        printIdWidth = printIdW
+        printIdWidth = pLayout.idW,
+        printMultiBeat = pLayout.multiBeat,
+        printHeadArgBits = pLayout.headArgBits,
+        printContArgBits = pLayout.contArgBits
       )
 
     FameOm.updateCircuit(circuit) { snap =>
