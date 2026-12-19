@@ -90,7 +90,7 @@ object SVASpec extends TestSuite:
         SimpleSVA.verilogTest(SVASpecParameter(32))(
           s"assert_0: assert property (ib0);",
           s"assert_1: assert property (@(posedge clock) ib0);",
-          s"assert_2: assert property (not ib0 or ib0);"
+          s"assert_2: assert property (ib0 implies ib0);"
         )
 
       test("assume"):
@@ -112,7 +112,7 @@ object SVASpec extends TestSuite:
         SimpleSVA.verilogTest(SVASpecParameter(32))(
           s"assume_0: assume property (ib0);",
           s"assume_1: assume property (@(posedge clock) ib0);",
-          s"assume_2: assume property (not ib0 or ib0);"
+          s"assume_2: assume property (ib0 implies ib0);"
         )
 
       test("cover"):
@@ -134,7 +134,7 @@ object SVASpec extends TestSuite:
         SimpleSVA.verilogTest(SVASpecParameter(32))(
           s"cover_0: cover property (ib0);",
           s"cover_1: cover property (@(posedge clock) ib0);",
-          s"cover_2: cover property (not ib0 or ib0);"
+          s"cover_2: cover property (ib0 implies ib0);"
         )
 
       test("reset enable"):
@@ -209,6 +209,22 @@ object SVASpec extends TestSuite:
             Assert(delayed)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
           "@(posedge clock) ib0 ##1 ib1"
+        )
+
+      test("### nested in [*n] peels unit clock wrapper"):
+        @generator
+        object SimpleSVA
+            extends Generator[SVASpecParameter, SVASpecLayers, SVASpecIO, SVASpecProbe]
+            with HasVerilogTest:
+          def architecture(parameter: SVASpecParameter) =
+            val io           = summon[Interface[SVASpecIO]]
+            given ClockEvent = posedge(io.clock)
+            val s:   Sequence = io.ib0.S.*(0, Some(1)) ### io.ib1.S
+            val rep: Sequence = s.*(2)
+
+            Assert(rep)
+        SimpleSVA.verilogTest(SVASpecParameter(32))(
+          "@(posedge clock) (ib0[*0:1] ##1 ib1)[*2]"
         )
 
       test("##n"):
@@ -414,6 +430,75 @@ object SVASpec extends TestSuite:
           s"@(posedge clock) ib0[=1:2]"
         )
 
+      test("boolean occurrence operands and rejection"):
+        @generator
+        object BoolOccSVA
+            extends Generator[SVASpecParameter, SVASpecLayers, SVASpecIO, SVASpecProbe]
+            with HasVerilogTest:
+          def architecture(parameter: SVASpecParameter) =
+            val io           = summon[Interface[SVASpecIO]]
+            given ClockEvent = posedge(io.clock)
+            val a            = io.ib0.S
+            val b            = io.ib1.S
+            Cover((a & b).*->(1, 1), "meet_g")
+            Cover((a | b).*=(1, 2), "join_n")
+            Cover((a intersect b).*->(1, 1), "both_g")
+        BoolOccSVA.verilogTest(SVASpecParameter(32))(
+          "meet_g: cover property (@(posedge clock) ib0 & ib1[->1]);",
+          "join_n: cover property (@(posedge clock) ib0 | ib1[=1:2]);",
+          "both_g: cover property (@(posedge clock) ib0 & ib1[->1]);"
+        )
+
+        @generator
+        object BadMultiCycleOcc
+            extends Generator[SVASpecParameter, SVASpecLayers, SVASpecIO, SVASpecProbe]
+            with HasVerilogTest:
+          def architecture(parameter: SVASpecParameter) =
+            val io           = summon[Interface[SVASpecIO]]
+            given ClockEvent = posedge(io.clock)
+            Cover((io.ib0.S ### io.ib1.S).*->(1, 1))
+        intercept[IllegalArgumentException] {
+          BadMultiCycleOcc.verilogString(SVASpecParameter(32))
+        }
+
+        @generator
+        object BadChainedOcc
+            extends Generator[SVASpecParameter, SVASpecLayers, SVASpecIO, SVASpecProbe]
+            with HasVerilogTest:
+          def architecture(parameter: SVASpecParameter) =
+            val io           = summon[Interface[SVASpecIO]]
+            given ClockEvent = posedge(io.clock)
+            Cover((io.ib0.S.*(1)).*->(1, 1))
+        intercept[IllegalArgumentException] {
+          BadChainedOcc.verilogString(SVASpecParameter(32))
+        }
+
+        @generator
+        object BadCrossClockOcc
+            extends Generator[MultiClockParameter, MultiClockLayers, MultiClockIO, MultiClockProbe]
+            with HasVerilogTest:
+          def architecture(parameter: MultiClockParameter) =
+            val io           = summon[Interface[MultiClockIO]]
+            given ClockEvent = posedge(io.clock0)
+            val bClk1        = posedge(io.clock1)(io.ib1.S)
+            Cover((io.ib0.S | bClk1).*=(1, 2))
+        intercept[IllegalArgumentException] {
+          BadCrossClockOcc.verilogString(MultiClockParameter(32))
+        }
+
+        @generator
+        object BadCrossEdgeOcc
+            extends Generator[SVASpecParameter, SVASpecLayers, SVASpecIO, SVASpecProbe]
+            with HasVerilogTest:
+          def architecture(parameter: SVASpecParameter) =
+            val io           = summon[Interface[SVASpecIO]]
+            given ClockEvent = posedge(io.clock)
+            val negA         = negedge(io.clock)(io.ib0.S)
+            Cover(negA.*->(1, 1))
+        intercept[IllegalArgumentException] {
+          BadCrossEdgeOcc.verilogString(SVASpecParameter(32))
+        }
+
       test("and"):
         @generator
         object SimpleSVA
@@ -554,7 +639,7 @@ object SVASpec extends TestSuite:
 
             Assert(prop)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          s"(not ib0 or ib1)"
+          s"ib0 implies ib1"
         )
 
       test("|->"):
@@ -593,6 +678,42 @@ object SVASpec extends TestSuite:
         SimpleSVA.verilogTest(SVASpecParameter(32))(
           "(@(posedge clock) ib0 ##1 1'h1) |-> (@(posedge clock) ib1)"
         )
+      test("|=> nullable antecedent"):
+        @generator
+        object SimpleSVA
+            extends Generator[SVASpecParameter, SVASpecLayers, SVASpecIO, SVASpecProbe]
+            with HasVerilogTest:
+          def architecture(parameter: SVASpecParameter) =
+            val io           = summon[Interface[SVASpecIO]]
+            given ClockEvent = posedge(io.clock)
+            val a:    Referable[Bool] = io.ib0
+            val b:    Referable[Bool] = io.ib1
+            val prop: Property        = a.S.*(0, Some(1)) |=> b.S
+
+            Assert(prop)
+        SimpleSVA.verilogTest(SVASpecParameter(32))(
+          "(@(posedge clock) ib0[*0:1] ##1 1'h1)",
+          "|-> (@(posedge clock) ib1)"
+        )
+      test("concat hoists aliased clocks via CIRCT CanonicalizeLTLClocks"):
+        @generator
+        object SimpleSVA
+            extends Generator[SVASpecParameter, SVASpecLayers, SVASpecIO, SVASpecProbe]
+            with HasVerilogTest:
+          def architecture(parameter: SVASpecParameter) =
+            val io       = summon[Interface[SVASpecIO]]
+            val clkAlias = Wire(Clock())
+            clkAlias := io.clock
+            val lhs  =
+              given ClockEvent = posedge(clkAlias)
+              io.ib0.S.*(0, Some(1))
+            val prop =
+              given ClockEvent = posedge(io.clock)
+              lhs.##(1)(io.ib1.S)
+            Assert(prop)
+        SimpleSVA.verilogTest(SVASpecParameter(32))(
+          "@(posedge clock) ib0[*0:1] ##1 ib1"
+        )
       test("implies"):
         @generator
         object SimpleSVA
@@ -609,8 +730,40 @@ object SVASpec extends TestSuite:
 
             Assert(prop)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          s"(not (@(posedge clock) ib0) or (@(posedge clock) ib1))"
+          s"(@(posedge clock) ib0) implies (@(posedge clock) ib1)"
         )
+      test("implies preserves nonvacuity on export"):
+        @generator
+        object SimpleSVA
+            extends Generator[SVASpecParameter, SVASpecLayers, SVASpecIO, SVASpecProbe]
+            with HasVerilogTest:
+          def architecture(parameter: SVASpecParameter) =
+            val io           = summon[Interface[SVASpecIO]]
+            given ClockEvent = posedge(io.clock)
+            val a: Referable[Bool] = io.ib0
+            val b: Referable[Bool] = io.ib1
+
+            Cover((!a.S) implies b.S, "cov_neg_lhs")
+            Cover((a.S |-> b.S) implies b.S, "cov_vac_lhs")
+            Cover((a.S ### b.S) implies (a.S |-> b.S), "cov_seq_vac_rhs")
+            Cover((a.S |-> b.S) implies (a.S ### b.S), "cov_vac_lhs_seq_rhs")
+            Cover((a.S ### b.S) implies (b.S ### a.S), "cov_seq_seq")
+        SimpleSVA.verilogTest(SVASpecParameter(32)) { raw =>
+          val sv = raw.replaceAll("\\s+", " ")
+          sv.contains("cov_neg_lhs: cover property (not (@(posedge clock) ib0) implies (@(posedge clock) ib1));") &&
+          sv.contains(
+            "cov_vac_lhs: cover property (((@(posedge clock) ib0) |-> (@(posedge clock) ib1)) implies (@(posedge clock) ib1));"
+          ) &&
+          sv.contains(
+            "cov_seq_vac_rhs: cover property ((@(posedge clock) ib0 ##1 ib1) implies ((@(posedge clock) ib0) |-> (@(posedge clock) ib1)));"
+          ) &&
+          sv.contains(
+            "cov_vac_lhs_seq_rhs: cover property (((@(posedge clock) ib0) |-> (@(posedge clock) ib1)) implies (@(posedge clock) ib0 ##1 ib1));"
+          ) &&
+          sv.contains(
+            "cov_seq_seq: cover property ((@(posedge clock) ib0 ##1 ib1) implies (@(posedge clock) ib1 ##1 ib0));"
+          )
+        }
       test("property and"):
         @generator
         object SimpleSVA
@@ -728,8 +881,7 @@ object SVASpec extends TestSuite:
 
             Assert(prop)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          "(not ((@(posedge clock) ib0) or (@(posedge clock) ib1))",
-          "or (@(posedge clock) ib0) and (@(posedge clock) ib1))"
+          "(@(posedge clock) ib0) iff (@(posedge clock) ib1)"
         )
       test("#-#"):
         @generator
