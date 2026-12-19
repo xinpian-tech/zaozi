@@ -9,11 +9,11 @@
         "slang-src": "slang-src"
       },
       "locked": {
-        "lastModified": 1797617449,
-        "narHash": "sha256-g+Q0iadFYgL2/clBNo5boNtEYAqWFOx0Uz1Pqnn9PpI=",
+        "lastModified": 1797658691,
+        "narHash": "sha256-XrEqUdJljBl7Kw2bNcDLQlYHMrVHxjWw2s1IZJQ7zec=",
         "owner": "xinpian-tech",
         "repo": "circt-nix",
-        "rev": "cddeb29bede9f81185bdb359353a565ecfba65c0",
+        "rev": "5f1ddb6fc226a37e5f4de10a061616523fe5cafb",
         "type": "github"
       },
       "original": {
@@ -26,11 +26,11 @@
     "circt-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1797617425,
-        "narHash": "sha256-vUWFOBCtpMyOR4nJfBhbertuLSA6Rf7NF2pJdR3oHS4=",
+        "lastModified": 1797658666,
+        "narHash": "sha256-WWom7tV58TWSPkB8am0G1l6gQ6yrvrLqIhPTMo/Nwss=",
         "owner": "xinpian-tech",
         "repo": "circt",
-        "rev": "f8005d71d233cbe622b6c6419cb6fbbb9feeea96",
+        "rev": "d81ac90cc7a8b2c71231b93a9101ad9740b7a7d5",
         "type": "github"
       },
       "original": {
