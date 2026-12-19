@@ -9,11 +9,11 @@
         "slang-src": "slang-src"
       },
       "locked": {
-        "lastModified": 1790966688,
-        "narHash": "sha256-ik1nwXXyXOBwg55noitT1anE0mwAjsaGm1T/a0s0U2U=",
+        "lastModified": 1797658691,
+        "narHash": "sha256-XrEqUdJljBl7Kw2bNcDLQlYHMrVHxjWw2s1IZJQ7zec=",
         "owner": "xinpian-tech",
         "repo": "circt-nix",
-        "rev": "8c9ecaa0935beb71842d21776c255c0c326e2ca4",
+        "rev": "5f1ddb6fc226a37e5f4de10a061616523fe5cafb",
         "type": "github"
       },
       "original": {
@@ -26,11 +26,11 @@
     "circt-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1790966098,
-        "narHash": "sha256-59wq+Mm8VBTDMyP3VhLLPCYPadg3MvE/JlX+fqaolaA=",
+        "lastModified": 1797658666,
+        "narHash": "sha256-WWom7tV58TWSPkB8am0G1l6gQ6yrvrLqIhPTMo/Nwss=",
         "owner": "xinpian-tech",
         "repo": "circt",
-        "rev": "4a1a1ae24590322263cc68e852d975010d72a766",
+        "rev": "d81ac90cc7a8b2c71231b93a9101ad9740b7a7d5",
         "type": "github"
       },
       "original": {
@@ -153,17 +153,17 @@
     "llvm-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1788198821,
-        "narHash": "sha256-1qERhNh9h0fbF4e3IRpAPqnWQXGow5l39z1sda6Lxl8=",
+        "lastModified": 1797039938,
+        "narHash": "sha256-I8YFkTmAdd7VYnhRHOouvwHh8yzM4tGVqvpKmb11pug=",
         "owner": "llvm",
         "repo": "llvm-project",
-        "rev": "e297b52ec9d8b5c38042e53ae5650922717970cd",
+        "rev": "a2ff16f7bae77afb252dc54dc7df4b6a9df12e35",
         "type": "github"
       },
       "original": {
         "owner": "llvm",
         "repo": "llvm-project",
-        "rev": "e297b52ec9d8b5c38042e53ae5650922717970cd",
+        "rev": "a2ff16f7bae77afb252dc54dc7df4b6a9df12e35",
         "type": "github"
       }
     },

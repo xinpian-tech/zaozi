@@ -136,7 +136,7 @@ object SIntSpec extends TestSuite:
           io.bool.dontCare()
           io.bits.dontCare()
       Div.verilogTest(SIntSpecParameter(8))(
-        "assign sint = $unsigned($signed($signed({a[7], a}) / $signed({b[7], b})));"
+        "assign sint = $unsigned($signed({a[7], a}) / $signed({b[7], b}));"
       )
 
     test("%"):
@@ -148,7 +148,7 @@ object SIntSpec extends TestSuite:
           io.bool.dontCare()
           io.bits.dontCare()
       Mod.verilogTest(SIntSpecParameter(8))(
-        "wire [7:0] _GEN_0 = $unsigned($signed($signed(a) % $signed(b)));"
+        "wire [7:0] _GEN_0 = $unsigned($signed(a) % $signed(b));"
       )
 
     test("<"):
@@ -258,8 +258,7 @@ object SIntSpec extends TestSuite:
           io.bool.dontCare()
           io.bits.dontCare()
       ShiftLeftUInt.verilogTest(SIntSpecParameter(8))(
-        "wire [262:0] _GEN_0 = {{255{a[7]}}, a} << c;",
-        "assign sint = _GEN_0[8:0];"
+        "assign sint = {a[7], a} << c;"
       )
 
     test(">> int"):
@@ -291,6 +290,6 @@ object SIntSpec extends TestSuite:
           io.bool.dontCare()
           io.bits.dontCare()
       ShiftRightUInt.verilogTest(SIntSpecParameter(8))(
-        "wire [7:0] shifted = $unsigned($signed($signed(a) >>> c));",
+        "wire [7:0] shifted = $unsigned($signed(a) >>> c);",
         "assign sint = {shifted[7], shifted};"
       )

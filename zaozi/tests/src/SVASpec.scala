@@ -191,7 +191,7 @@ object SVASpec extends TestSuite:
           out.contains("ltl.concat") && !out.contains("ltl.clocked_delay")
         )
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          "(@(posedge clock) ib0) ##0 (@(posedge clock) ib1)"
+          "@(posedge clock) ib0 ##0 ib1"
         )
 
       test("###"):
@@ -208,8 +208,7 @@ object SVASpec extends TestSuite:
 
             Assert(delayed)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          "(@(posedge clock) ib0) ##0",
-          "(@(posedge clock) ##1 ib1)"
+          "@(posedge clock) ib0 ##1 ib1"
         )
 
       test("##n"):
@@ -232,8 +231,7 @@ object SVASpec extends TestSuite:
           "firrtl.int.verif.assert"
         )
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          "(@(posedge clock) ib0) ##0",
-          "(@(posedge clock) ##5 ib1)"
+          "@(posedge clock) ib0 ##5 ib1"
         )
 
       test("##[n:m]"):
@@ -252,8 +250,7 @@ object SVASpec extends TestSuite:
 
             Assert(delayed)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          "(@(posedge clock) ib0) ##0",
-          "(@(posedge clock) ##[1:2] ib1)"
+          "@(posedge clock) ib0 ##[1:2] ib1"
         )
 
       test("reject invalid ## ranges"):
@@ -300,8 +297,7 @@ object SVASpec extends TestSuite:
         SimpleSVA.verilogTest(SVASpecParameter(32))(
           "assert0:",
           "assert1:",
-          "(@(posedge clock) ib0) ##0",
-          "(@(posedge clock) ##[+] ib1)"
+          "@(posedge clock) ib0 ##[+] ib1"
         )
 
       test("##[*]"):
@@ -324,8 +320,7 @@ object SVASpec extends TestSuite:
         SimpleSVA.verilogTest(SVASpecParameter(32))(
           "assert0:",
           "assert1:",
-          "(@(posedge clock) ib0) ##0",
-          "(@(posedge clock) ##[*] ib1)"
+          "@(posedge clock) ib0 ##[*] ib1"
         )
 
       test("[*n]"):
@@ -541,9 +536,7 @@ object SVASpec extends TestSuite:
 
             Assert(sequence)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          "(@(posedge clock) 1'h1) ##0",
-          "(@(posedge clock) ##[*] ib0)",
-          "(@(posedge clock) ##[*] 1'h1)",
+          "(@(posedge clock) 1'h1 ##[*] ib0 ##[*] 1'h1)",
           "intersect (@(posedge clock) ib1)"
         )
 
@@ -598,9 +591,7 @@ object SVASpec extends TestSuite:
 
             Assert(prop)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          "(@(posedge clock) ib0) ##0",
-          "(@(posedge clock) ##1 1'h1)",
-          "|-> (@(posedge clock) ib1)"
+          "(@(posedge clock) ib0 ##1 1'h1) |-> (@(posedge clock) ib1)"
         )
       test("implies"):
         @generator
@@ -775,8 +766,7 @@ object SVASpec extends TestSuite:
             Assert(prop)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
           "not",
-          "((@(posedge clock) ib0) ##0",
-          "(@(posedge clock) ##1 1'h1) |-> not",
+          "((@(posedge clock) ib0 ##1 1'h1) |-> not",
           "(@(posedge clock) ib1))"
         )
       test("#=# property rhs"):
@@ -796,8 +786,7 @@ object SVASpec extends TestSuite:
             Assert(prop)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
           "not",
-          "((@(posedge clock) ib0) ##0",
-          "(@(posedge clock) ##1 1'h1) |-> not not",
+          "((@(posedge clock) ib0 ##1 1'h1) |-> not not",
           "(@(posedge clock) ib1))"
         )
       test("always"):
@@ -884,11 +873,7 @@ object SVASpec extends TestSuite:
 
             Assert(a.S ### b.S ### a.S ### b.S ### a.S)
         SimpleSVA.verilogTest(SVASpecParameter(32))(
-          "((@(posedge clock) ib0) ##0",
-          "(@(posedge clock) ##1 ib1) ##0",
-          "(@(posedge clock) ##1 ib0) ##0",
-          "(@(posedge clock) ##1 ib1) ##0",
-          "(@(posedge clock) ##1 ib0))"
+          "@(posedge clock) ib0 ##1 ib1 ##1 ib0 ##1 ib1 ##1 ib0"
         )
       test("Asynchronous"):
         @generator
@@ -921,9 +906,7 @@ object SVASpec extends TestSuite:
             Assert(a.S ### negedge(io.clock1)(b.S) ### a.S)
 
         MultiClock.verilogTest(MultiClockParameter(32))(
-          "((@(posedge clock0) ib0) ##0",
-          "(@(posedge clock0) ##1 (@(negedge clock1) ib1)) ##0",
-          "(@(posedge clock0) ##1 ib0))"
+          "@(posedge clock0) ib0 ##1 (@(negedge clock1) ib1) ##1 ib0"
         )
       test("Operator uses contextual clock"):
         @generator
