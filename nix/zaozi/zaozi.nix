@@ -37,6 +37,8 @@ let
           ./../../testlib
           ./../../rvdecoderdb
           ./../../omlib
+          ./../../syntheke
+          ./../../fame
         ];
       };
 
