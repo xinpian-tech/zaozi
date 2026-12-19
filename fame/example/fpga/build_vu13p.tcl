@@ -1,8 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 set work_dir [lindex $argv 0]
 set ip_reuse [lindex $argv 1] ;# Optional path to existing proj with pre-synthesized xdma_0/axi_clock_converter_0/axis_clock_converter_0/jtag_axi_0
+set pcie_arg [lindex $argv 2] ;# Optional PCIe lane width: 1, 2, 4, 8, or 16 (defaults to fame_transport.tcl or 16)
 set part     "xcvu13p-fhgb2104-2-e"
 set_param general.maxThreads 16
+
+# Default PCIe Gen3 x16 transport parameters (overridable by $work_dir/fame_transport.tcl or argv[2])
+set pcie_lanes         16
+set xdma_link_width    "X16"
+set xdma_link_speed    "8.0_GT/s"
+set dma_data_width     512
+set dma_keep_bytes     64
+set xdma_axi_clk_mhz   250
+set xdma_pcie_blk_locn "X0Y1"
+set xdma_refclk_mhz    "100_MHz"
+
+if {[file exists "$work_dir/fame_transport.tcl"]} {
+  source "$work_dir/fame_transport.tcl"
+}
+if {$pcie_arg ne ""} {
+  set clean_lanes [string map {x "" X ""} $pcie_arg]
+  switch -- $clean_lanes {
+    1  { set pcie_lanes 1;  set xdma_link_width "X1";  set dma_data_width 64;  set dma_keep_bytes 8;  set xdma_axi_clk_mhz 125 }
+    2  { set pcie_lanes 2;  set xdma_link_width "X2";  set dma_data_width 64;  set dma_keep_bytes 8;  set xdma_axi_clk_mhz 250 }
+    4  { set pcie_lanes 4;  set xdma_link_width "X4";  set dma_data_width 128; set dma_keep_bytes 16; set xdma_axi_clk_mhz 250 }
+    8  { set pcie_lanes 8;  set xdma_link_width "X8";  set dma_data_width 256; set dma_keep_bytes 32; set xdma_axi_clk_mhz 250 }
+    16 { set pcie_lanes 16; set xdma_link_width "X16"; set dma_data_width 512; set dma_keep_bytes 64; set xdma_axi_clk_mhz 250 }
+    default { error "Unsupported PCIe lane width '$pcie_arg' (expected 1, 2, 4, 8, or 16)" }
+  }
+}
+puts "Configuring Zaozi FAME XDMA transport: PCIe Gen3 $xdma_link_width ($dma_data_width-bit @ $xdma_axi_clk_mhz MHz)"
 
 create_project -force fame_ditdah32 "$work_dir/proj" -part $part
 
@@ -15,18 +42,18 @@ if {$ip_reuse ne "" && [file exists "$ip_reuse/fame_vu13p.srcs/sources_1/ip/xdma
 } else {
   create_ip -name xdma -vendor xilinx.com -library ip -version 4.2 -module_name xdma_0
   set_property -dict [list \
-    CONFIG.pcie_blk_locn {X0Y1} \
-    CONFIG.pl_link_cap_max_link_width {X16} \
-    CONFIG.pl_link_cap_max_link_speed {8.0_GT/s} \
-    CONFIG.axi_data_width {512_bit} \
-    CONFIG.axisten_freq {250} \
+    CONFIG.pcie_blk_locn $xdma_pcie_blk_locn \
+    CONFIG.pl_link_cap_max_link_width $xdma_link_width \
+    CONFIG.pl_link_cap_max_link_speed $xdma_link_speed \
+    CONFIG.axi_data_width "${dma_data_width}_bit" \
+    CONFIG.axisten_freq $xdma_axi_clk_mhz \
     CONFIG.xdma_axi_intf_mm {AXI_Stream} \
     CONFIG.xdma_rnum_chnl {1} \
     CONFIG.xdma_wnum_chnl {1} \
     CONFIG.axilite_master_en {true} \
     CONFIG.axilite_master_size {1} \
     CONFIG.axilite_master_scale {Megabytes} \
-    CONFIG.ref_clk_freq {100_MHz} \
+    CONFIG.ref_clk_freq $xdma_refclk_mhz \
   ] [get_ips xdma_0]
 
   create_ip -name axi_clock_converter -vendor xilinx.com -library ip -version 2.1 -module_name axi_clock_converter_0
@@ -39,7 +66,7 @@ if {$ip_reuse ne "" && [file exists "$ip_reuse/fame_vu13p.srcs/sources_1/ip/xdma
 
   create_ip -name axis_clock_converter -vendor xilinx.com -library ip -module_name axis_clock_converter_0
   set_property -dict [list \
-    CONFIG.TDATA_NUM_BYTES {64} \
+    CONFIG.TDATA_NUM_BYTES $dma_keep_bytes \
     CONFIG.IS_ACLK_ASYNC {1} \
     CONFIG.HAS_TLAST {1} \
     CONFIG.HAS_TKEEP {1} \
@@ -61,6 +88,7 @@ add_files -fileset sources_1 [list \
 ]
 set_property file_type SystemVerilog [get_files *.sv]
 set_property top fame_ditdah32_top [current_fileset]
+set_property generic "PCIE_LANES=$pcie_lanes DMA_DATA_WIDTH=$dma_data_width" [current_fileset]
 add_files -fileset constrs_1 "$work_dir/fame_ditdah32.xdc"
 
 launch_runs synth_1 -jobs 16
