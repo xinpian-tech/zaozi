@@ -7,7 +7,7 @@ import me.jiuyang.zaozi.fame.ir.*
 import me.jiuyang.zaozi.fame.om.*
 
 import org.llvm.circt.scalalib.capi.dialect.firrtl.{FirrtlDirection, TypeApi as FirrtlTypeApi, given}
-import org.llvm.circt.scalalib.dialect.firrtl.operation.{WhenApi, given}
+import org.llvm.circt.scalalib.dialect.firrtl.operation.{RegResetType, WhenApi, given}
 import org.llvm.mlir.scalalib.capi.ir.{Block, Context, Location, Operation, Type, Value, given}
 import upickle.default.{read, write, ReadWriter}
 
@@ -110,10 +110,13 @@ final class StateSnapshotPass(
             s"mutating registers or memory drain ports on a shared module definition would corrupt outside-DUT instances (specialize the module definition)"
         )
       if enableMemFreezeDrain then
-        val clkPorts = FirrtlIrUtils.readPorts(mod).filter(p => p.tpe.isClock && p.direction == FirrtlDirection.In)
         for memOp <- memOps do
           val nameA    = memOp.getInherentAttributeByName("name")
           val mName    = if !nameA.isNull && nameA.isString then nameA.stringAttrGetValue else "mem"
+          if FirrtlIrUtils.enclosingLayerPath(memOp).nonEmpty then
+            throw new IllegalStateException(
+              s"StateSnapshotPass: firrtl.mem '$mName' in module '$modName' sits inside a firrtl.layerblock and cannot be wired onto the outer Freeze-Mode drain bus"
+            )
           val numPorts = memOp.getNumResults.toInt
           val hasRead  = (0 until numPorts).exists { pIdx =>
             val pTpe     = memOp.getResult(pIdx.toLong).getType
@@ -129,14 +132,52 @@ final class StateSnapshotPass(
             throw new IllegalStateException(
               s"StateSnapshotPass: firrtl.mem '$mName' in module '$modName' has no read or read-write port for Freeze-Mode drain"
             )
-          if clkPorts.size > 1 then
-            for pIdx <- 0 until numPorts do
-              val clkDrv = findPortSubfieldDriver(mod, memOp.getResult(pIdx.toLong), "clk")
-              val traced = clkDrv.flatMap(v => FirrtlIrUtils.traceLocalClockPortNameStrict(mod, v))
-              if traced.isEmpty then
+          // Strict clock preflight applies unconditionally (both single-clock and multi-clock modules) so gated or
+          // derived clocks driving any memory port are rejected cleanly before IR mutation.
+          for pIdx <- 0 until numPorts do
+            val clkDrv = findPortSubfieldDriver(mod, memOp.getResult(pIdx.toLong), "clk")
+            val traced = clkDrv.flatMap(v => FirrtlIrUtils.traceLocalClockPortNameStrict(mod, v))
+            if traced.isEmpty then
+              throw new IllegalStateException(
+                s"StateSnapshotPass: firrtl.mem '$mName' port $pIdx in module '$modName' has an untraceable or derived clock driver"
+              )
+
+    // Pre-flight check memory-bearing child instances across the full module hierarchy (no layerblock-nested child
+    // instances driving outer drain wires, and every memory clock traces strictly through every instance boundary).
+    if enableMemFreezeDrain then
+      val preHasMem = mutable.HashMap.empty[String, Boolean]
+      val preClks   = mutable.HashMap.empty[String, Vector[String]]
+      for modOp <- graph.postorderModules do
+        val mName    = FirrtlIrUtils.moduleName(modOp)
+        val inDut    = seenDutMod.contains(mName)
+        val local    =
+          if inDut && !isExternalObsMod(mName) then
+            FirrtlIrUtils.walkPreOrder(modOp).filter(_.getName.str == "firrtl.mem").map(inspectMemOp(modOp, _))
+          else Vector.empty
+        val clkSet   = mutable.LinkedHashSet.empty[String]
+        local.foreach(_.portLocalClks.foreach(clkSet += _))
+        var anyChild = false
+        for instOp <- graph.instancesIn(modOp) do
+          val memTargets = FirrtlIrUtils
+            .instanceTargetModules(instOp)
+            .filter(c => preHasMem.getOrElse(c, false) && !isExternalObsMod(c))
+          if memTargets.nonEmpty then
+            anyChild = true
+            if FirrtlIrUtils.enclosingLayerPath(instOp).nonEmpty then
+              val iNameA = instOp.getInherentAttributeByName("name")
+              val iName  = if !iNameA.isNull && iNameA.isString then iNameA.stringAttrGetValue else "inst"
+              throw new IllegalStateException(
+                s"StateSnapshotPass: memory-bearing instance '$iName' in module '$mName' sits inside a firrtl.layerblock and cannot drive the outer Freeze-Mode drain bus"
+              )
+            for callee <- memTargets; cClk <- preClks.getOrElse(callee, Vector.empty) do
+              val parentClk = findInstanceClockParentPort(modOp, instOp, cClk).getOrElse(
                 throw new IllegalStateException(
-                  s"StateSnapshotPass: firrtl.mem '$mName' port $pIdx in multi-clock module '$modName' has an untraceable or derived clock driver"
+                  s"StateSnapshotPass: memory clock '$cClk' on child module '$callee' instantiated in '$mName' cannot be strictly traced to a parent clock port"
                 )
+              )
+              clkSet += parentClk
+        preHasMem(mName) = local.nonEmpty || anyChild
+        if local.nonEmpty || anyChild then preClks(mName) = clkSet.toVector
 
     // 1. Inventory all FF / LUTRAM registers (`firrtl.reg` / `firrtl.regreset`) inside DUT subtree
     val stateRecs = mutable.ArrayBuffer.empty[FameStateElementRecord]
@@ -293,7 +334,7 @@ final class StateSnapshotPass(
             if (c.getName.str == "firrtl.matchingconnect" || c.getName.str == "firrtl.connect") &&
               FirrtlIrUtils.valueKey(c.getOperand(0)) == pKey =>
           c.getOperand(1)
-      }.lastOption.flatMap(v => FirrtlIrUtils.traceLocalClockPortName(parentMod, v))
+      }.lastOption.flatMap(v => FirrtlIrUtils.traceLocalClockPortNameStrict(parentMod, v))
     }
 
   /** Rewrites all `firrtl.mem` instances in the DUT subtree to attach a unified Freeze-Mode readout bus. */
@@ -444,6 +485,7 @@ final class StateSnapshotPass(
     val allExtraClkSfx    = modMemClks.values.flatMap(_.tail).map(FirrtlIrUtils.sanitizeIdentFragment).toSet
     def drainNamesFor(pfx: String):                                             Map[String, String] = Map(
       "clk"    -> s"${pfx}_clk",
+      "rst"    -> s"${pfx}_rst",
       "en"     -> s"${pfx}_en",
       "active" -> s"${pfx}_active",
       "sel"    -> s"${pfx}_sel",
@@ -479,6 +521,7 @@ final class StateSnapshotPass(
         val pName = clkPortNameFor(drainPrefix, modClks, ck)
         drainClkByLocalClk(ck) = FirrtlIrUtils.appendPortToModule(mod, pName, clkType, FirrtlDirection.In, loc)
       val pClk               = drainClkByLocalClk(modClks.head)
+      val pRst               = FirrtlIrUtils.appendPortToModule(mod, dNames("rst"), u1Type, FirrtlDirection.In, loc)
       val pEn                = FirrtlIrUtils.appendPortToModule(mod, dNames("en"), u1Type, FirrtlDirection.In, loc)
       val pActive            =
         if isTop then pEn
@@ -511,7 +554,7 @@ final class StateSnapshotPass(
 
       // 4a. Instrument every local `firrtl.mem` in `mod` (bidirectional Freeze-Mode Drain + Restore!)
       for mInfo <- localMemsByMod.getOrElse(modName, Vector.empty) do
-        // Emit `mySel` & `myWr` BEFORE `mInfo.op` (or its top-level ancestor in `body` if nested inside `when`/`layerblock`)
+        // Emit `mySel` & `myWr` BEFORE `mInfo.op` (or its top-level ancestor in `body` if nested inside `when`)
         val memDomAnc = topLevelAncestorInBody(mInfo.op)
         val beforeMem = Some(memDomAnc.getOrElse(mInfo.op))
         val myIdConst = FirrtlIrUtils.emitConstUInt(body, selBits, relOffset, loc, before = beforeMem)
@@ -525,6 +568,7 @@ final class StateSnapshotPass(
           mInfo = mInfo,
           drainClkByLocalClk = drainClkByLocalClk.toMap,
           defaultDrainClk = pClk,
+          drainRst = pRst,
           drainEn = pEn,
           mySel = mySel,
           myWr = myWr,
@@ -538,7 +582,7 @@ final class StateSnapshotPass(
         dataTerms += FirrtlIrUtils.emitMux(body, mySel, chunkVal, zeroChunk, loc)
         relOffset += 1
 
-      // 4b. Rebuild child instances (including `firrtl.instance_choice` and instances nested inside `when`/`layerblock`)
+      // 4b. Rebuild child instances (including `firrtl.instance_choice` and instances nested inside `when`)
       //     that have totalCount > 0 to append the per-domain drain clock port(s) + bidirectional drain/restore ports
       val childInsts = graph.instancesIn(mod).filter { op =>
         FirrtlIrUtils
@@ -561,6 +605,7 @@ final class StateSnapshotPass(
           (cPortName, pClkVal)
         }
         val extra        = childClkInfo.map { case (cPortName, _) => (cPortName, clkType, FirrtlDirection.In) } ++ Seq(
+          (dNames("rst"), u1Type, FirrtlDirection.In),
           (dNames("en"), u1Type, FirrtlDirection.In),
           (dNames("active"), u1Type, FirrtlDirection.In),
           (dNames("sel"), selType, FirrtlDirection.In),
@@ -573,14 +618,15 @@ final class StateSnapshotPass(
         val oldNum       = instOp.getNumResults.toInt
         val newInst      = FirrtlIrUtils.rebuildInstanceWithAppendedPorts(instOp, extra)
         val nChildClks   = childClkInfo.size
-        val cEn          = newInst.getResult((oldNum + nChildClks).toLong)
-        val cActive      = newInst.getResult((oldNum + nChildClks + 1).toLong)
-        val cSel         = newInst.getResult((oldNum + nChildClks + 2).toLong)
-        val cAddr        = newInst.getResult((oldNum + nChildClks + 3).toLong)
-        val cWord        = newInst.getResult((oldNum + nChildClks + 4).toLong)
-        val cWe          = newInst.getResult((oldNum + nChildClks + 5).toLong)
-        val cWdata       = newInst.getResult((oldNum + nChildClks + 6).toLong)
-        val cData        = newInst.getResult((oldNum + nChildClks + 7).toLong)
+        val cRst         = newInst.getResult((oldNum + nChildClks).toLong)
+        val cEn          = newInst.getResult((oldNum + nChildClks + 1).toLong)
+        val cActive      = newInst.getResult((oldNum + nChildClks + 2).toLong)
+        val cSel         = newInst.getResult((oldNum + nChildClks + 3).toLong)
+        val cAddr        = newInst.getResult((oldNum + nChildClks + 4).toLong)
+        val cWord        = newInst.getResult((oldNum + nChildClks + 5).toLong)
+        val cWe          = newInst.getResult((oldNum + nChildClks + 6).toLong)
+        val cWdata       = newInst.getResult((oldNum + nChildClks + 7).toLong)
+        val cData        = newInst.getResult((oldNum + nChildClks + 8).toLong)
 
         val domBefore = nestedAncOpt
         val loConst   = FirrtlIrUtils.emitConstUInt(body, selBits, relOffset, loc, before = domBefore)
@@ -593,6 +639,7 @@ final class StateSnapshotPass(
 
         for ((_, pClkVal), ci) <- childClkInfo.zipWithIndex do
           FirrtlIrUtils.emitConnect(instBlock, newInst.getResult((oldNum + ci).toLong), pClkVal, loc)
+        FirrtlIrUtils.emitConnect(instBlock, cRst, pRst, loc)
         FirrtlIrUtils.emitConnect(instBlock, cEn, pEn, loc)
         FirrtlIrUtils.emitConnect(instBlock, cActive, inRange, loc)
         FirrtlIrUtils.emitConnect(instBlock, cSel, childSel, loc)
@@ -644,6 +691,7 @@ final class StateSnapshotPass(
     mInfo:              MemInfo,
     drainClkByLocalClk: Map[String, Value],
     defaultDrainClk:    Value,
+    drainRst:           Value,
     drainEn:            Value,
     mySel:              Value,
     myWr:               Value,
@@ -657,11 +705,18 @@ final class StateSnapshotPass(
     using Arena,
     Context
   ): Value =
-    val memOp    = mInfo.op
-    val memBlk   = memOp.getBlock
-    val numPorts = memOp.getNumResults.toInt
-    val numWords = math.max(1, (mInfo.dataWidth + memDrainChunkBits - 1) / memDrainChunkBits)
-    val beforeOp = Some(nestedAncOpt.getOrElse(memOp))
+    val memOp           = mInfo.op
+    // If `firrtl.mem` is nested inside a `firrtl.when`, hoist `memOp` itself (0 operands) into module `body` right
+    // before its top-level enclosing `when` ancestor. Every existing user connect inside the `when` remains dominated
+    // by `memOp`, while freeze-mode `drainWhen` override and shadow-register logic live unconditionally in `body`!
+    val hoistedFromWhen = nestedAncOpt.isDefined
+    nestedAncOpt.foreach { nestAnc =>
+      memOp.removeFromParent()
+      body.insertOwnedOperationBefore(nestAnc, memOp)
+    }
+    val numPorts        = memOp.getNumResults.toInt
+    val numWords        = math.max(1, (mInfo.dataWidth + memDrainChunkBits - 1) / memDrainChunkBits)
+    val beforeOp        = Some(memOp)
 
     // Replace every connect driving `subfield(portVal, "clk")` across ALL blocks in `mod` (including nested `when`).
     def replaceAllClkConnects(portVal: Value, targetClk: Value): Unit =
@@ -787,11 +842,35 @@ final class StateSnapshotPass(
       if tpe.isUInt then onesU else FirrtlIrUtils.emitBitCast(blk, onesU, tpe, loc)
 
     // 1. Route every port's clock to its corresponding clock domain's `fame_mem_drain_clk`
-    for (pIdx, pVal, _, _, _) <- portKinds do
+    val portDrainClks = portKinds.map { case (pIdx, pVal, _, _, _) =>
       val portClk =
         if pIdx < mInfo.portLocalClks.size then drainClkByLocalClk.getOrElse(mInfo.portLocalClks(pIdx), defaultDrainClk)
         else defaultDrainClk
       replaceAllClkConnects(pVal, portClk)
+      portClk
+    }
+
+    // If `memOp` was hoisted out of a `firrtl.when`, ensure every port has valid default drives in `body` right after
+    // `memOp` (before the user `when`) so FIRRTL initialization is complete on paths where the user `when` is false!
+    if hoistedFromWhen then
+      val afterMemInit =
+        val nxt = memOp.getNextInBlock
+        if nxt.isNull then None else Some(nxt)
+      val defZero1     = FirrtlIrUtils.emitConstUInt(body, 1, 0, loc, before = afterMemInit)
+      for ((_, pVal, _, _, _), pClk) <- portKinds.zip(portDrainClks) do
+        val pTpe = pVal.getType
+        val nFld = pTpe.getBundleNumFields.toInt
+        for fi <- 0 until nFld do
+          val fld = pTpe.getBundleFieldByIndex(fi)
+          if !fld.getIsFlip then
+            val fName = fld.getName
+            val fTpe  = fld.getType
+            val sf    = FirrtlIrUtils.emitSubfield(body, pVal, fName, loc, before = afterMemInit)
+            val initV =
+              if fName == "clk" then pClk
+              else if fName == "en" || fName == "wmode" then defZero1
+              else FirrtlIrUtils.emitInvalidValue(body, fTpe, loc, before = afterMemInit)
+            FirrtlIrUtils.emitConnect(body, sf, initV, loc, before = afterMemInit)
 
     val (readPortIdx, rdataField) = chosenReadIdx.getOrElse(
       throw new IllegalStateException(
@@ -822,32 +901,32 @@ final class StateSnapshotPass(
         val afterMem =
           val nxt = memOp.getNextInBlock
           if nxt.isNull then None else Some(nxt)
-        val z1Init   = FirrtlIrUtils.emitConstUInt(memBlk, 1, 0, loc, before = afterMem)
+        val z1Init   = FirrtlIrUtils.emitConstUInt(body, 1, 0, loc, before = afterMem)
         val rdataW   = FirrtlIrUtils.emitWire(
-          memBlk,
+          body,
           modNs.newName(s"fame_mem_rdata_muxed_${mInfo.memName}"),
           rdataFieldTpe,
           loc,
           before = afterMem
         )
         val uEnW     = FirrtlIrUtils.emitWire(
-          memBlk,
+          body,
           modNs.newName(s"fame_mem_user_en_${mInfo.memName}"),
           1.getUInt,
           loc,
           before = afterMem
         )
-        FirrtlIrUtils.emitConnect(memBlk, uEnW, z1Init, loc, before = afterMem)
+        FirrtlIrUtils.emitConnect(body, uEnW, z1Init, loc, before = afterMem)
         val uWmodeW  =
           if isChosenReadRw then
             val wm = FirrtlIrUtils.emitWire(
-              memBlk,
+              body,
               modNs.newName(s"fame_mem_user_wmode_${mInfo.memName}"),
               1.getUInt,
               loc,
               before = afterMem
             )
-            FirrtlIrUtils.emitConnect(memBlk, wm, z1Init, loc, before = afterMem)
+            FirrtlIrUtils.emitConnect(body, wm, z1Init, loc, before = afterMem)
             Some(wm)
           else None
 
@@ -880,17 +959,18 @@ final class StateSnapshotPass(
         Some((rdataW, uEnW, uWmodeW))
       else None
 
-    // 2. Append trailing `firrtl.when %drainEn` override block (last-connect semantics) in `memBlk` so normal-mode
-    //    connects inside arbitrary user `firrtl.when` trees are preserved untouched when `drainEn == 0` and strictly
-    //    overridden when `drainEn == 1` (disabling `en := 0` on ALL non-selected read/RW/write ports so their BRAM
-    //    output registers are NEVER clobbered while another memory is being drained!).
+    // 2. Append trailing `firrtl.when %drainEn` override block (last-connect semantics) unconditionally in `body` so
+    //    normal-mode connects inside arbitrary user `firrtl.when` trees are preserved untouched when `drainEn == 0`
+    //    and strictly overridden when `drainEn == 1` (disabling `en := 0` on ALL non-selected read/RW/write ports!).
     val drainWhen = summon[WhenApi].op(drainEn, loc)
-    memBlk.appendOwnedOperation(drainWhen.operation)
+    body.appendOwnedOperation(drainWhen.operation)
     val dwBlk     = drainWhen.condBlock
     val dwZero1   = FirrtlIrUtils.emitConstUInt(dwBlk, 1, 0, loc)
     val dwOne1    = FirrtlIrUtils.emitConstUInt(dwBlk, 1, 1, loc)
 
-    for (pIdx, pVal, isRead, isRW, isWrite) <- portKinds do
+    for ((pIdx, pVal, isRead, isRW, isWrite), pClk) <- portKinds.zip(portDrainClks) do
+      val sfClk = FirrtlIrUtils.emitSubfield(dwBlk, pVal, "clk", loc)
+      FirrtlIrUtils.emitConnect(dwBlk, sfClk, pClk, loc)
       if pIdx == chosenWritePortIdx then
         val (_, isChosenRw, wDataField, wMaskField) = chosenWriteIdx.get
         val addrFieldIdx                            = FirrtlIrUtils.bundleFieldIndexOpt(pVal.getType, "addr").get
@@ -938,106 +1018,122 @@ final class StateSnapshotPass(
     FirrtlIrUtils.emitConnect(swBlk, sfREn, dwOne1, loc)
     FirrtlIrUtils.emitConnect(swBlk, sfRAddr, fitAddrIn(swBlk, rAddrW), loc)
 
-    // Tap raw `rdata` for the drain mux AND (when `readLatency >= 1`) shadow-capture pre-freeze `rdata` on the first
-    // selected freeze cycle so resuming (`drainEn: 1 -> 0`) replays the exact pre-freeze output register value until
-    // the target issues its next real read!
-    val rawData = FirrtlIrUtils.emitSubfield(memBlk, rpVal, rdataField, loc)
+    // Tap raw `rdata` for the drain mux AND (when `readLatency >= 1`) shadow-capture pre-freeze `rdata`:
+    //   - Control registers (`startedReg`, `restoreVReg`, and `(L - 1)`-stage `readPipeRegs`) are AsyncReset to 0
+    //     by `drainRst` (`hostReset`) so power-on / simulation start never sees X or bogus shadow data.
+    //   - `capPreFreeze` is gated by `!restoreVReg` so a second freeze before any new user read preserves `savedRdata`
+    //     instead of clobbering it with stale drain `rawData` from the prior freeze.
+    //   - For `readLatency = L >= 2`, `restoreVReg` stays asserted until a post-resume user read completes all `L`
+    //     pipeline cycles (`readCompleting`), preventing premature exposure of stale drain `rawData`.
+    val rawData = FirrtlIrUtils.emitSubfield(body, rpVal, rdataField, loc)
     val rawTpe  = rawData.getType
     shadowWiresOpt.foreach { case (rdataW, uEnW, uWmodeWOpt) =>
-      val zero1        = FirrtlIrUtils.emitConstUInt(memBlk, 1, 0, loc)
-      val notDrainEn   = FirrtlIrUtils.emitNot(memBlk, drainEn, loc)
-      val startedReg   = FirrtlIrUtils.emitReg(
-        memBlk,
+      val zero1        = FirrtlIrUtils.emitConstUInt(body, 1, 0, loc)
+      val notDrainEn   = FirrtlIrUtils.emitNot(body, drainEn, loc)
+      val startedReg   = FirrtlIrUtils.emitRegReset(
+        body,
         modNs.newName(s"fame_mem_drain_started_${mInfo.memName}"),
         1.getUInt,
         readDrainClk,
-        loc = loc
+        drainRst,
+        zero1,
+        loc = loc,
+        resetType = RegResetType.AsyncReset
       )
-      val restoreVReg  = FirrtlIrUtils.emitReg(
-        memBlk,
+      val restoreVReg  = FirrtlIrUtils.emitRegReset(
+        body,
         modNs.newName(s"fame_mem_rdata_hold_${mInfo.memName}"),
         1.getUInt,
         readDrainClk,
-        loc = loc
+        drainRst,
+        zero1,
+        loc = loc,
+        resetType = RegResetType.AsyncReset
       )
       val savedRdata   = FirrtlIrUtils.emitReg(
-        memBlk,
+        body,
         modNs.newName(s"fame_mem_rdata_shadow_${mInfo.memName}"),
         rawTpe,
         readDrainClk,
         loc = loc
       )
-      val notStarted   = FirrtlIrUtils.emitNot(memBlk, startedReg, loc)
-      val capPreFreeze = FirrtlIrUtils.emitAndAll(memBlk, Seq(drainEn, mySel, notStarted), loc)
+      val notStarted   = FirrtlIrUtils.emitNot(body, startedReg, loc)
+      val notRestoreV  = FirrtlIrUtils.emitNot(body, restoreVReg, loc)
+      val capPreFreeze = FirrtlIrUtils.emitAndAll(body, Seq(drainEn, mySel, notStarted, notRestoreV), loc)
       val nextStarted  = FirrtlIrUtils.emitMux(
-        memBlk,
+        body,
         drainEn,
-        FirrtlIrUtils.emitOr(memBlk, startedReg, mySel, loc),
+        FirrtlIrUtils.emitOr(body, startedReg, mySel, loc),
         zero1,
         loc
       )
-      FirrtlIrUtils.emitConnect(memBlk, startedReg, nextStarted, loc)
-      val nextSaved    = FirrtlIrUtils.emitMux(memBlk, capPreFreeze, rawData, savedRdata, loc)
-      FirrtlIrUtils.emitConnect(memBlk, savedRdata, nextSaved, loc)
+      FirrtlIrUtils.emitConnect(body, startedReg, nextStarted, loc)
+      val nextSaved    = FirrtlIrUtils.emitMux(body, capPreFreeze, rawData, savedRdata, loc)
+      FirrtlIrUtils.emitConnect(body, savedRdata, nextSaved, loc)
 
-      val userReadEn   = uWmodeWOpt match
+      val userReadEn     = uWmodeWOpt match
         case Some(uWmodeW) =>
-          FirrtlIrUtils.emitAndAll(memBlk, Seq(notDrainEn, uEnW, FirrtlIrUtils.emitNot(memBlk, uWmodeW, loc)), loc)
+          FirrtlIrUtils.emitAndAll(body, Seq(notDrainEn, uEnW, FirrtlIrUtils.emitNot(body, uWmodeW, loc)), loc)
         case None          =>
-          FirrtlIrUtils.emitAnd(memBlk, notDrainEn, uEnW, loc)
-      val nextRestoreV = FirrtlIrUtils.emitMux(
-        memBlk,
+          FirrtlIrUtils.emitAnd(body, notDrainEn, uEnW, loc)
+      val readCompleting =
+        if mInfo.readLatency <= 1 then userReadEn
+        else
+          val pipeStages = (0 until (mInfo.readLatency - 1)).map { stIdx =>
+            FirrtlIrUtils.emitRegReset(
+              body,
+              modNs.newName(s"fame_mem_rpipe_${mInfo.memName}_$stIdx"),
+              1.getUInt,
+              readDrainClk,
+              drainRst,
+              zero1,
+              loc = loc,
+              resetType = RegResetType.AsyncReset
+            )
+          }
+          var prevStage  = userReadEn
+          for stReg <- pipeStages do
+            val nextSt = FirrtlIrUtils.emitMux(body, drainEn, zero1, prevStage, loc)
+            FirrtlIrUtils.emitConnect(body, stReg, nextSt, loc)
+            prevStage = stReg
+          pipeStages.last
+      val nextRestoreV   = FirrtlIrUtils.emitMux(
+        body,
         drainEn,
-        FirrtlIrUtils.emitOr(memBlk, restoreVReg, mySel, loc),
-        FirrtlIrUtils.emitMux(memBlk, userReadEn, zero1, restoreVReg, loc),
+        FirrtlIrUtils.emitOr(body, restoreVReg, mySel, loc),
+        FirrtlIrUtils.emitMux(body, readCompleting, zero1, restoreVReg, loc),
         loc
       )
-      FirrtlIrUtils.emitConnect(memBlk, restoreVReg, nextRestoreV, loc)
+      FirrtlIrUtils.emitConnect(body, restoreVReg, nextRestoreV, loc)
 
-      val useShadow = FirrtlIrUtils.emitAnd(memBlk, notDrainEn, restoreVReg, loc)
-      val userRdata = FirrtlIrUtils.emitMux(memBlk, useShadow, savedRdata, rawData, loc)
-      FirrtlIrUtils.emitConnect(memBlk, rdataW, userRdata, loc)
+      val useShadow = FirrtlIrUtils.emitAnd(body, notDrainEn, restoreVReg, loc)
+      val userRdata = FirrtlIrUtils.emitMux(body, useShadow, savedRdata, rawData, loc)
+      FirrtlIrUtils.emitConnect(body, rdataW, userRdata, loc)
     }
 
     val flatBits =
       if rawTpe.isUInt then rawData
-      else if rawTpe.isSInt then FirrtlIrUtils.emitAsUInt(memBlk, rawData, loc)
-      else FirrtlIrUtils.emitBitCast(memBlk, rawData, mInfo.dataWidth.getUInt, loc)
+      else if rawTpe.isSInt then FirrtlIrUtils.emitAsUInt(body, rawData, loc)
+      else FirrtlIrUtils.emitBitCast(body, rawData, mInfo.dataWidth.getUInt, loc)
 
     val chunks = (0 until numWords).map { wIdx =>
       val lo  = wIdx * memDrainChunkBits
       val hi  = math.min(mInfo.dataWidth - 1, lo + memDrainChunkBits - 1)
-      val raw = FirrtlIrUtils.emitBits(memBlk, flatBits, hi, lo, loc)
+      val raw = FirrtlIrUtils.emitBits(body, flatBits, hi, lo, loc)
       val w   = hi - lo + 1
       if w == memDrainChunkBits then raw
       else
-        val pad = FirrtlIrUtils.emitConstUInt(memBlk, memDrainChunkBits - w, 0, loc)
-        FirrtlIrUtils.emitCat(memBlk, pad, raw, loc)
+        val pad = FirrtlIrUtils.emitConstUInt(body, memDrainChunkBits - w, 0, loc)
+        FirrtlIrUtils.emitCat(body, pad, raw, loc)
     }
 
-    val memBlkChunk =
-      if chunks.size == 1 then chunks.head
-      else
-        chunks.zipWithIndex.tail.foldLeft(chunks.head) { case (acc, (chunk, wIdx)) =>
-          val wConst = FirrtlIrUtils.emitConstUInt(memBlk, wordBits, wIdx, loc)
-          val isWord = FirrtlIrUtils.emitEq(memBlk, drainWord, wConst, loc)
-          FirrtlIrUtils.emitMux(memBlk, isWord, chunk, acc, loc)
-        }
-
-    nestedAncOpt match
-      case None          => memBlkChunk
-      case Some(nestAnc) =>
-        val w   = FirrtlIrUtils.emitWire(
-          body,
-          modNs.newName(s"_fame_mem_chunk_${mInfo.memName}"),
-          memDrainChunkBits.getUInt,
-          loc,
-          before = Some(nestAnc)
-        )
-        val inv = FirrtlIrUtils.emitInvalidValue(body, memDrainChunkBits.getUInt, loc, before = Some(nestAnc))
-        FirrtlIrUtils.emitConnect(body, w, inv, loc, before = Some(nestAnc))
-        FirrtlIrUtils.emitConnect(memBlk, w, memBlkChunk, loc)
-        w
+    if chunks.size == 1 then chunks.head
+    else
+      chunks.zipWithIndex.tail.foldLeft(chunks.head) { case (acc, (chunk, wIdx)) =>
+        val wConst = FirrtlIrUtils.emitConstUInt(body, wordBits, wIdx, loc)
+        val isWord = FirrtlIrUtils.emitEq(body, drainWord, wConst, loc)
+        FirrtlIrUtils.emitMux(body, isWord, chunk, acc, loc)
+      }
 end StateSnapshotPass
 
 object StateSnapshotPass:
@@ -1045,6 +1141,7 @@ object StateSnapshotPass:
     if n <= 1 then 0 else 32 - Integer.numberOfLeadingZeros(n - 1)
 
   val PortMemDrainClk:    String = "fame_mem_drain_clk"
+  val PortMemDrainRst:    String = "fame_mem_drain_rst"
   val PortMemDrainEn:     String = "fame_mem_drain_en"
   val PortMemDrainActive: String = "fame_mem_drain_active"
   val PortMemDrainSel:    String = "fame_mem_drain_sel"
@@ -1056,6 +1153,7 @@ object StateSnapshotPass:
 
   val DrainPortNames: Set[String] = Set(
     PortMemDrainClk,
+    PortMemDrainRst,
     PortMemDrainEn,
     PortMemDrainActive,
     PortMemDrainSel,

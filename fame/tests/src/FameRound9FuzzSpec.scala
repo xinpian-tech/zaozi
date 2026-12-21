@@ -180,10 +180,11 @@ object FameRound9FuzzSpec extends TestSuite:
         stA = step1(simAxi, arrA, stA)._1
 
       // Host-side golden memory & pending RX queue (with random multi-cycle host latency)
-      val hostMem  = mutable.HashMap.empty[Long, Long]
-      var pendWrA  = Option.empty[(Long, Int)]          // (addr, strb)
-      val rxQueue  = mutable.Queue.empty[(Int, BigInt)] // (readyAtCycle, flit)
-      var simCycle = 0
+      val hostMem       = mutable.HashMap.empty[Long, Long]
+      var pendWrA       = Option.empty[(Long, Int)]          // (addr, strb)
+      val rxQueue       = mutable.Queue.empty[(Int, BigInt)] // (readyAtCycle, flit)
+      var stalledTxFlit = Option.empty[BigInt]
+      var simCycle      = 0
 
       def stepAxi(
         arValid: Boolean = false,
@@ -206,15 +207,23 @@ object FameRound9FuzzSpec extends TestSuite:
         writeBits(arrA, inA, "axi_wStrb", 4, BigInt(wStrb & 0xf))
         writeBits(arrA, inA, "axi_rReady", 1, if rReady then 1 else 0)
         writeBits(arrA, inA, "axi_bReady", 1, if bReady then 1 else 0)
-        writeBits(arrA, inA, "tx_ready", 1, 1)
+        val txReady    = rngA.nextBoolean()
+        writeBits(arrA, inA, "tx_ready", 1, if txReady then 1 else 0)
         if rxQueue.nonEmpty && rxQueue.head._1 <= simCycle then
           val (_, flit) = rxQueue.dequeue()
           writeBits(arrA, inA, "rx_valid", 1, 1)
           writeBits(arrA, inA, "rx_flit", 64, flit)
         val (ns, outs) = step1(simAxi, arrA, stA)
-        // Host captures TX flits
-        if readBits(outs, outA, "tx_valid", 1) != 0 then
-          val flit = readBits(outs, outA, "tx_flit", 64)
+        // Host captures TX flits strictly on `tx_valid && tx_ready` (verifying backpressure stability when stalled!)
+        val curTxV     = readBits(outs, outA, "tx_valid", 1) != 0
+        val curTxF     = readBits(outs, outA, "tx_flit", 64)
+        stalledTxFlit.foreach { expF =>
+          require(curTxV && curTxF == expF, s"AXI4-Lite TX flit mutated/dropped under tx_ready=0 backpressure!")
+        }
+        if curTxV && !txReady then stalledTxFlit = Some(curTxF)
+        else if curTxV && txReady then
+          stalledTxFlit = None
+          val flit = curTxF
           val tag  = ((flit >> 62) & 3).toInt
           val lat  = 1 + rngA.nextInt(3)
           tag match
@@ -372,16 +381,19 @@ object FameRound9FuzzSpec extends TestSuite:
           stU = ns
 
         // Loopback 16 random bytes (serialRx -> serialTx), both back-to-back & with random idle gaps!
-        val sentBytes = Vector.tabulate(16)(_ => rngU.nextInt(256))
-        val recvBytes = mutable.ArrayBuffer.empty[Int]
-        var nextSend  = 0
-        var waitGap   = 0
-        var busyCyc   = 0
-        var prevSerRx = 1
-        for _ <- 0 until (16 * 12 * div + 100) do
+        val sentBytes    = Vector.tabulate(16)(_ => rngU.nextInt(256))
+        val recvBytes    = mutable.ArrayBuffer.empty[Int]
+        var nextSend     = 0
+        var waitGap      = 0
+        var busyCyc      = 0
+        var prevSerRx    = 1
+        var uartStalledF = Option.empty[BigInt]
+        for cycIdx <- 0 until (16 * 12 * div + 160) do
           java.util.Arrays.fill(arrU, false)
           writeBits(arrU, inU, "serialTx", 1, prevSerRx)
-          writeBits(arrU, inU, "tx_ready", 1, 1)
+          // Periodically assert `tx_ready = 0` backpressure for 3 consecutive cycles to verify hold & stability
+          val txReady = (cycIdx % 7) >= 3
+          writeBits(arrU, inU, "tx_ready", 1, if txReady then 1 else 0)
           if busyCyc == 0 && waitGap == 0 && nextSend < sentBytes.size then
             writeBits(arrU, inU, "rx_valid", 1, 1)
             writeBits(arrU, inU, "rx_flit", 64, BigInt(sentBytes(nextSend)))
@@ -392,7 +404,15 @@ object FameRound9FuzzSpec extends TestSuite:
           else if waitGap > 0 then waitGap -= 1
           val (ns, o) = step1(simU, arrU, stU)
           prevSerRx = readBits(o, outU, "serialRx", 1).toInt
-          if readBits(o, outU, "tx_valid", 1) == 1 then recvBytes += (readBits(o, outU, "tx_flit", 64).toInt & 0xff)
+          val uTxV    = readBits(o, outU, "tx_valid", 1) == 1
+          val uTxF    = readBits(o, outU, "tx_flit", 64)
+          uartStalledF.foreach { expF =>
+            require(uTxV && uTxF == expF, s"UART div=$div TX flit mutated/dropped under tx_ready=0 backpressure!")
+          }
+          if uTxV && !txReady then uartStalledF = Some(uTxF)
+          else if uTxV && txReady then
+            uartStalledF = None
+            recvBytes += (uTxF.toInt & 0xff)
           stU = ns
         require(recvBytes.toVector == sentBytes, s"UART div=$div loopback mismatch: got=$recvBytes exp=$sentBytes")
 

@@ -1403,6 +1403,10 @@ final class Fame1TransformPass(
           loc
         )
 
+      drainPortByRole.get("rst").foreach { rp =>
+        FirrtlIrUtils.emitConnect(body, innerInst.operation.getResult(rp.index.toLong), hostReset, loc)
+      }
+
       val drainChPorts = mutable.ArrayBuffer.empty[String]
       for role <- Seq("en", "sel", "addr", "word", "we", "wdata", "data") do
         drainPortByRole.get(role).foreach { dp =>

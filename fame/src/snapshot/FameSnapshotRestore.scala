@@ -415,6 +415,12 @@ object IcapFramePatcher:
       for (_, fOutIdx, _) <- rtlMap.sharedOutputs do roots += fpgaTs.outputs(fOutIdx)._2
       for fi <- fpgaTs.states.indices do roots += fpgaTs.nextStates(fi)
 
+      // Keep unmapped `bb:` BRAM cutpoint inputs symbolic rather than silently grounding them to `false`
+      val unmappedBbFpgaIns = ZoomieRtlAligner
+        .inputConeOf(fpgaTs, roots)
+        .filter(fi => !fpgaInToShared.contains(fi) && fpgaTs.inputs(fi).startsWith("bb:"))
+      for fi <- unmappedBbFpgaIns.toVector.sorted do sb.append(s"(declare-const fpga_bb_in_t${t}_$fi Bool)\n")
+
       ZoomieRtlAligner.emitDagSmt(
         sb = sb,
         ts = fpgaTs,
@@ -422,13 +428,14 @@ object IcapFramePatcher:
         prefix = s"fn_t$t",
         inputExpr = fi =>
           fpgaInToShared.get(fi) match
-            case Some((ri, sIdx)) =>
+            case Some((ri, sIdx))                       =>
               val v = rtlMap.foldedShellInputs.getOrElse(
                 ri,
                 if sIdx < effLookahead(t).length then effLookahead(t)(sIdx) else false
               )
               if v then "true" else "false"
-            case None             => "false",
+            case None if unmappedBbFpgaIns.contains(fi) => s"fpga_bb_in_t${t}_$fi"
+            case None                                   => "false",
         stateExpr = fi =>
           if t == 0 then
             if freeSet.contains(fi) then s"f_t0_$fi"

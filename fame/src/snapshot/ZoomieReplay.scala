@@ -540,123 +540,164 @@ object ZoomieXilinxPrims:
       |  parameter WRITE_MODE_A = "READ_FIRST",
       |  parameter WRITE_MODE_B = "READ_FIRST",
       |  parameter integer WRITE_WIDTH_A = 0,
-      |  parameter integer WRITE_WIDTH_B = 36
-      |) (
-      |  output [31:0] CASDOUTA,
-      |  output [31:0] CASDOUTB,
-      |  output [3:0]  CASDOUTPA,
-      |  output [3:0]  CASDOUTPB,
-      |  output        CASOUTDBITERR,
-      |  output        CASOUTSBITERR,
-      |  output        DBITERR,
-      |  output [31:0] DOUTADOUT,
-      |  output [31:0] DOUTBDOUT,
-      |  output [3:0]  DOUTPADOUTP,
-      |  output [3:0]  DOUTPBDOUTP,
-      |  output [7:0]  ECCPARITY,
-      |  output [8:0]  RDADDRECC,
-      |  output        SBITERR,
-      |  input  [14:0] ADDRARDADDR,
-      |  input  [14:0] ADDRBWRADDR,
-      |  input         ADDRENA,
-      |  input         ADDRENB,
-      |  input         CASDIMUXA,
-      |  input         CASDIMUXB,
-      |  input  [31:0] CASDINA,
-      |  input  [31:0] CASDINB,
-      |  input  [3:0]  CASDINPA,
-      |  input  [3:0]  CASDINPB,
-      |  input         CASDOMUXA,
-      |  input         CASDOMUXB,
-      |  input         CASDOMUXEN_A,
-      |  input         CASDOMUXEN_B,
-      |  input         CASINDBITERR,
-      |  input         CASINSBITERR,
-      |  input         CASOREGIMUXA,
-      |  input         CASOREGIMUXB,
-      |  input         CASOREGIMUXEN_A,
-      |  input         CASOREGIMUXEN_B,
-      |  input         CLKARDCLK,
-      |  input         CLKBWRCLK,
-      |  input  [31:0] DINADIN,
-      |  input  [31:0] DINBDIN,
-      |  input  [3:0]  DINPADINP,
-      |  input  [3:0]  DINPBDINP,
-      |  input         ECCPIPECE,
-      |  input         ENARDEN,
-      |  input         ENBWREN,
-      |  input         INJECTDBITERR,
-      |  input         INJECTSBITERR,
-      |  input         REGCEAREGCE,
-      |  input         REGCEB,
-      |  input         RSTRAMARSTRAM,
-      |  input         RSTRAMB,
-      |  input         RSTREGARSTREG,
-      |  input         RSTREGB,
-      |  input         SLEEP,
-      |  input  [3:0]  WEA,
-      |  input  [7:0]  WEBWE
-      |);
-      |  reg [31:0] mem32 [0:1023];
-      |  reg [3:0]  memp4 [0:1023];
-      |  reg [31:0] dout_a_r  = INIT_A[31:0];
-      |  reg [31:0] dout_b_r  = INIT_B[31:0];
-      |  reg [3:0]  dout_pa_r = INIT_A[35:32];
-      |  reg [3:0]  dout_pb_r = INIT_B[35:32];
-      |  integer _j;
-      |  initial begin
-      |    for (_j = 0; _j < 1024; _j = _j + 1) begin
-      |      mem32[_j] = 32'h0;
-      |      memp4[_j] = 4'h0;
-      |    end
-      |  end
-      |
-      |  wire [9:0] rd_addr = ADDRARDADDR[14:5];
-      |  wire [9:0] wr_addr = ADDRBWRADDR[14:5];
-      |
-      |  always @(posedge CLKARDCLK) begin
-      |    if (ENARDEN && !SLEEP) begin
-      |      if (RSTRAMARSTRAM) begin
-      |        dout_a_r  <= SRVAL_A[31:0];
-      |        dout_b_r  <= SRVAL_B[31:0];
-      |        dout_pa_r <= SRVAL_A[35:32];
-      |        dout_pb_r <= SRVAL_B[35:32];
-      |      end else begin
-      |        dout_a_r  <= mem32[rd_addr];
-      |        dout_b_r  <= mem32[rd_addr];
-      |        dout_pa_r <= memp4[rd_addr];
-      |        dout_pb_r <= memp4[rd_addr];
-      |      end
-      |    end
-      |  end
-      |
-      |  always @(posedge CLKBWRCLK) begin
-      |    if (ENBWREN && !SLEEP) begin
-      |      if (WEBWE[0]) begin mem32[wr_addr][7:0]   <= DINADIN[7:0];   memp4[wr_addr][0] <= DINPADINP[0]; end
-      |      if (WEBWE[1]) begin mem32[wr_addr][15:8]  <= DINADIN[15:8];  memp4[wr_addr][1] <= DINPADINP[1]; end
-      |      if (WEBWE[2]) begin mem32[wr_addr][23:16] <= DINADIN[23:16]; memp4[wr_addr][2] <= DINPADINP[2]; end
-      |      if (WEBWE[3]) begin mem32[wr_addr][31:24] <= DINADIN[31:24]; memp4[wr_addr][3] <= DINPADINP[3]; end
-      |    end
-      |  end
-      |
-      |  assign DOUTADOUT     = dout_a_r;
-      |  assign DOUTBDOUT     = dout_b_r;
-      |  assign DOUTPADOUTP   = dout_pa_r;
-      |  assign DOUTPBDOUTP   = dout_pb_r;
-      |  assign CASDOUTA      = dout_a_r;
-      |  assign CASDOUTB      = dout_b_r;
-      |  assign CASDOUTPA     = dout_pa_r;
-      |  assign CASDOUTPB     = dout_pb_r;
-      |  assign CASOUTDBITERR = 1'b0;
-      |  assign CASOUTSBITERR = 1'b0;
-      |  assign DBITERR       = 1'b0;
-      |  assign ECCPARITY     = 8'h00;
-      |  assign RDADDRECC     = 9'h000;
-      |  assign SBITERR       = 1'b0;
-      |endmodule
-      |
-      |`endif // ZOOMIE_XILINX_PRIMS_V
-      |""".stripMargin
+      |  parameter integer WRITE_WIDTH_B = 36,
+      |""".stripMargin +
+      (0 until 128).map(i => f"  parameter [255:0] INIT_${i}%02X = 256'h0,\n").mkString +
+      (0 until 16).map(i => f"  parameter [255:0] INITP_${i}%02X = 256'h0${if i < 15 then "," else ""}\n").mkString +
+      """|) (
+         |  output [31:0] CASDOUTA,
+         |  output [31:0] CASDOUTB,
+         |  output [3:0]  CASDOUTPA,
+         |  output [3:0]  CASDOUTPB,
+         |  output        CASOUTDBITERR,
+         |  output        CASOUTSBITERR,
+         |  output        DBITERR,
+         |  output [31:0] DOUTADOUT,
+         |  output [31:0] DOUTBDOUT,
+         |  output [3:0]  DOUTPADOUTP,
+         |  output [3:0]  DOUTPBDOUTP,
+         |  output [7:0]  ECCPARITY,
+         |  output [8:0]  RDADDRECC,
+         |  output        SBITERR,
+         |  input  [14:0] ADDRARDADDR,
+         |  input  [14:0] ADDRBWRADDR,
+         |  input         ADDRENA,
+         |  input         ADDRENB,
+         |  input         CASDIMUXA,
+         |  input         CASDIMUXB,
+         |  input  [31:0] CASDINA,
+         |  input  [31:0] CASDINB,
+         |  input  [3:0]  CASDINPA,
+         |  input  [3:0]  CASDINPB,
+         |  input         CASDOMUXA,
+         |  input         CASDOMUXB,
+         |  input         CASDOMUXEN_A,
+         |  input         CASDOMUXEN_B,
+         |  input         CASINDBITERR,
+         |  input         CASINSBITERR,
+         |  input         CASOREGIMUXA,
+         |  input         CASOREGIMUXB,
+         |  input         CASOREGIMUXEN_A,
+         |  input         CASOREGIMUXEN_B,
+         |  input         CLKARDCLK,
+         |  input         CLKBWRCLK,
+         |  input  [31:0] DINADIN,
+         |  input  [31:0] DINBDIN,
+         |  input  [3:0]  DINPADINP,
+         |  input  [3:0]  DINPBDINP,
+         |  input         ECCPIPECE,
+         |  input         ENARDEN,
+         |  input         ENBWREN,
+         |  input         INJECTDBITERR,
+         |  input         INJECTSBITERR,
+         |  input         REGCEAREGCE,
+         |  input         REGCEB,
+         |  input         RSTRAMARSTRAM,
+         |  input         RSTRAMB,
+         |  input         RSTREGARSTREG,
+         |  input         RSTREGB,
+         |  input         SLEEP,
+         |  input  [3:0]  WEA,
+         |  input  [7:0]  WEBWE
+         |);
+         |  reg [31:0] mem32 [0:1023];
+         |  reg [3:0]  memp4 [0:1023];
+         |  reg [31:0] dout_a_r  = INIT_A[31:0];
+         |  reg [31:0] dout_b_r  = INIT_B[31:0];
+         |  reg [3:0]  dout_pa_r = INIT_A[35:32];
+         |  reg [3:0]  dout_pb_r = INIT_B[35:32];
+         |  integer _k;
+         |  initial begin
+         |""".stripMargin +
+      (0 until 128)
+        .map(i => f"    for (_k = 0; _k < 8; _k = _k + 1) mem32[${i * 8} + _k] = INIT_${i}%02X[_k*32 +: 32];\n")
+        .mkString +
+      (0 until 16)
+        .map(i => f"    for (_k = 0; _k < 64; _k = _k + 1) memp4[${i * 64} + _k] = INITP_${i}%02X[_k*4 +: 4];\n")
+        .mkString +
+      """|  end
+         |
+         |  wire [9:0] rd_addr = ADDRARDADDR[14:5];
+         |  wire [9:0] wr_addr = ADDRBWRADDR[14:5];
+         |  wire [9:0] rd_addr_lo = {ADDRARDADDR[14:6], 1'b0};
+         |  wire [9:0] rd_addr_hi = {ADDRARDADDR[14:6], 1'b1};
+         |  wire [9:0] wr_addr_lo = {ADDRBWRADDR[14:6], 1'b0};
+         |  wire [9:0] wr_addr_hi = {ADDRBWRADDR[14:6], 1'b1};
+         |
+         |  always @(posedge CLKARDCLK) begin
+         |    if (ENARDEN && !SLEEP) begin
+         |      if (RSTRAMARSTRAM) begin
+         |        dout_a_r  <= SRVAL_A[31:0];
+         |        dout_pa_r <= SRVAL_A[35:32];
+         |        if (READ_WIDTH_A == 72) begin
+         |          dout_b_r  <= SRVAL_B[31:0];
+         |          dout_pb_r <= SRVAL_B[35:32];
+         |        end
+         |      end else if (READ_WIDTH_A == 72) begin
+         |        dout_a_r  <= mem32[rd_addr_lo];
+         |        dout_b_r  <= mem32[rd_addr_hi];
+         |        dout_pa_r <= memp4[rd_addr_lo];
+         |        dout_pb_r <= memp4[rd_addr_hi];
+         |      end else begin
+         |        dout_a_r  <= mem32[rd_addr];
+         |        dout_pa_r <= memp4[rd_addr];
+         |        if (WRITE_WIDTH_A > 0) begin
+         |          if (WEA[0]) begin mem32[rd_addr][7:0]   <= DINADIN[7:0];   memp4[rd_addr][0] <= DINPADINP[0]; end
+         |          if (WEA[1]) begin mem32[rd_addr][15:8]  <= DINADIN[15:8];  memp4[rd_addr][1] <= DINPADINP[1]; end
+         |          if (WEA[2]) begin mem32[rd_addr][23:16] <= DINADIN[23:16]; memp4[rd_addr][2] <= DINPADINP[2]; end
+         |          if (WEA[3]) begin mem32[rd_addr][31:24] <= DINADIN[31:24]; memp4[rd_addr][3] <= DINPADINP[3]; end
+         |        end
+         |      end
+         |    end
+         |  end
+         |
+         |  always @(posedge CLKBWRCLK) begin
+         |    if (ENBWREN && !SLEEP) begin
+         |      if (WRITE_WIDTH_B == 72) begin
+         |        // UG573 72-bit SDP: DINADIN/DINPADINP (WEBWE[3:0]) -> low 36 bits, DINBDIN/DINPBDINP (WEBWE[7:4]) -> high 36 bits
+         |        if (WEBWE[0]) begin mem32[wr_addr_lo][7:0]   <= DINADIN[7:0];   memp4[wr_addr_lo][0] <= DINPADINP[0]; end
+         |        if (WEBWE[1]) begin mem32[wr_addr_lo][15:8]  <= DINADIN[15:8];  memp4[wr_addr_lo][1] <= DINPADINP[1]; end
+         |        if (WEBWE[2]) begin mem32[wr_addr_lo][23:16] <= DINADIN[23:16]; memp4[wr_addr_lo][2] <= DINPADINP[2]; end
+         |        if (WEBWE[3]) begin mem32[wr_addr_lo][31:24] <= DINADIN[31:24]; memp4[wr_addr_lo][3] <= DINPADINP[3]; end
+         |        if (WEBWE[4]) begin mem32[wr_addr_hi][7:0]   <= DINBDIN[7:0];   memp4[wr_addr_hi][0] <= DINPBDINP[0]; end
+         |        if (WEBWE[5]) begin mem32[wr_addr_hi][15:8]  <= DINBDIN[15:8];  memp4[wr_addr_hi][1] <= DINPBDINP[1]; end
+         |        if (WEBWE[6]) begin mem32[wr_addr_hi][23:16] <= DINBDIN[23:16]; memp4[wr_addr_hi][2] <= DINPBDINP[2]; end
+         |        if (WEBWE[7]) begin mem32[wr_addr_hi][31:24] <= DINBDIN[31:24]; memp4[wr_addr_hi][3] <= DINPBDINP[3]; end
+         |      end else begin
+         |        // UG573 <=36-bit SDP/TDP Port B: writes DINBDIN/DINPBDINP gated by WEBWE[3:0]
+         |        if (RSTRAMB) begin
+         |          dout_b_r  <= SRVAL_B[31:0];
+         |          dout_pb_r <= SRVAL_B[35:32];
+         |        end else if (READ_WIDTH_B > 0) begin
+         |          dout_b_r  <= mem32[wr_addr];
+         |          dout_pb_r <= memp4[wr_addr];
+         |        end
+         |        if (WEBWE[0]) begin mem32[wr_addr][7:0]   <= DINBDIN[7:0];   memp4[wr_addr][0] <= DINPBDINP[0]; end
+         |        if (WEBWE[1]) begin mem32[wr_addr][15:8]  <= DINBDIN[15:8];  memp4[wr_addr][1] <= DINPBDINP[1]; end
+         |        if (WEBWE[2]) begin mem32[wr_addr][23:16] <= DINBDIN[23:16]; memp4[wr_addr][2] <= DINPBDINP[2]; end
+         |        if (WEBWE[3]) begin mem32[wr_addr][31:24] <= DINBDIN[31:24]; memp4[wr_addr][3] <= DINPBDINP[3]; end
+         |      end
+         |    end
+         |  end
+         |
+         |  assign DOUTADOUT     = dout_a_r;
+         |  assign DOUTBDOUT     = dout_b_r;
+         |  assign DOUTPADOUTP   = dout_pa_r;
+         |  assign DOUTPBDOUTP   = dout_pb_r;
+         |  assign CASDOUTA      = dout_a_r;
+         |  assign CASDOUTB      = dout_b_r;
+         |  assign CASDOUTPA     = dout_pa_r;
+         |  assign CASDOUTPB     = dout_pb_r;
+         |  assign CASOUTDBITERR = 1'b0;
+         |  assign CASOUTSBITERR = 1'b0;
+         |  assign DBITERR       = 1'b0;
+         |  assign ECCPARITY     = 8'h00;
+         |  assign RDADDRECC     = 9'h000;
+         |  assign SBITERR       = 1'b0;
+         |endmodule
+         |
+         |`endif // ZOOMIE_XILINX_PRIMS_V
+         |""".stripMargin
 end ZoomieXilinxPrims
 
 /** Emits a race-free, directly runnable Zoomie waveform replay bundle (compatible with Verilator, ncsim/Xcelium, VCS,
@@ -683,7 +724,9 @@ object ZoomieReplayEmitter:
     windowCycles:   Long,
     t1CellsOpt:     Option[Map[String, Int]] = None,
     targetInstName: String = "u_target",
-    t0MemImages:    Map[Int, Vector[BigInt]] = Map.empty
+    t0MemImages:    Map[Int, Vector[BigInt]] = Map.empty,
+    ramToMemId:     Map[String, Int] = Map.empty,
+    omMemDrains:    Vector[me.jiuyang.zaozi.fame.om.FameMemDrainRecord] = Vector.empty
   ): ZoomieReplayManifest =
     os.makeDir.all(outputDir)
 
@@ -701,22 +744,42 @@ object ZoomieReplayEmitter:
       val bit  = t0Cells.getOrElse(b.relCell, 0)
       val hier = toSvHierPath(targetInstName, b.relCell)
       initSb.append(s"  $hier.Q = 1'b$bit;\n")
-    // Restore each BRAM (`RAMB18E2` / `RAMB36E2`) from its own per-memory image (never broadcast `mem_0` across distinct BRAMs)
+    // Restore each BRAM (`RAMB18E2` / `RAMB36E2`) by explicit `FameMemDrain` ID (`ramToMemId` / `omMemDrains`),
+    // never blindly broadcasting `mem_0` across distinct BRAMs!
     val sortedRams = plan.ramCells.sortBy(_.relCell)
     if sortedRams.size > 1 && t0MemImages.isEmpty && t0MemWords.nonEmpty then
       throw new IllegalArgumentException(
         s"ZoomieReplayEmitter: plan has ${sortedRams.size} BRAM cells (${sortedRams.map(_.relCell).mkString(", ")}); " +
           "pass per-memory images via t0MemImages instead of a single t0MemWords vector"
       )
+    def resolveMemDrainId(ram: ZoomiePhysicalCell, fallbackIdx: Int): Int =
+      ramToMemId.get(ram.relCell).getOrElse {
+        if omMemDrains.nonEmpty then
+          val relSegs = ram.relCell.split('/').filter(_.nonEmpty).toVector
+          // Prefer exact (instancePath suffix + memName) match, then unique memName segment match
+          val matches = omMemDrains.filter { m =>
+            val instSegs = m.instancePath.split('.').filter(_.nonEmpty).drop(1).toVector
+            val hasName  = relSegs.exists(s => s == m.memName || s.startsWith(s"${m.memName}_"))
+            val hasInst  = instSegs.isEmpty || instSegs.forall(iseg => relSegs.contains(iseg))
+            hasName && hasInst
+          }
+          if matches.size == 1 then matches.head.id
+          else
+            val byName = omMemDrains.filter(m => relSegs.exists(s => s == m.memName || s.startsWith(s"${m.memName}_")))
+            if byName.size == 1 then byName.head.id
+            else fallbackIdx
+        else fallbackIdx
+      }
     for (ram, ramIdx) <- sortedRams.zipWithIndex do
+      val memDrainId = resolveMemDrainId(ram, ramIdx)
       val hier       = toSvHierPath(targetInstName, ram.relCell)
       val maxDepth   = if ram.refName.startsWith("RAMB36") then 1024 else 512
       val words      =
-        if t0MemImages.nonEmpty then t0MemImages.getOrElse(ramIdx, Vector.empty)
+        if t0MemImages.nonEmpty then t0MemImages.getOrElse(memDrainId, Vector.empty)
         else t0MemWords.map(w => BigInt(w & 0xffffffffL))
       require(
         words.size <= maxDepth,
-        s"ZoomieReplayEmitter: memory image $ramIdx has ${words.size} words exceeding ${ram.refName} depth $maxDepth"
+        s"ZoomieReplayEmitter: memory image $memDrainId (cell '${ram.relCell}') has ${words.size} words exceeding ${ram.refName} depth $maxDepth"
       )
       val mirrorHalf = maxDepth == 512 && words.size <= 256
       val mask32     = BigInt("ffffffff", 16)

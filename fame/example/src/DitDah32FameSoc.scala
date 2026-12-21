@@ -101,8 +101,8 @@ object DitDah32FameDut
     // 3. Migrated UartGen (0x1000_0000 .. 0x1000_0FFF) + Syntheke Functional UART Bridge
     val uartP = UartP(divisor = p.uartDivisor, base = 0x10000000L, addrBits = 32, dataBits = 32, idBits = 1)
     val uart  = UartGen.instantiate(uartP)
-    uart.io.clk.clock := io.clock
-    uart.io.clk.reset := io.reset
+    uart.io.clock := io.clock
+    uart.io.reset := io.reset
 
     val uartBrP = FameUartBridgeParam(divisor = p.uartDivisor, flitWidth = p.flitWidth)
     val uartBr  = FameUartBridge.instantiate(uartBrP)

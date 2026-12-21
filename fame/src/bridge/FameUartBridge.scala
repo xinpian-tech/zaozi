@@ -27,7 +27,7 @@ class FameUartBridgeIO(p: FameUartBridgeParam) extends HWBundle(p):
 
 class FameUartBridgeProbe(p: FameUartBridgeParam) extends DVBundle[FameUartBridgeParam, FameUartBridgeLayers](p)
 
-/** Standard FireSim/Syntheke Target-Side 8N1 UART Console Bridge (`FameTokenFlitProtocol("UartSerial")`).
+/** Standard FireSim/Syntheke Target-Side 8N1 UART Console Bridge (split [[FameFlitStreamProtocol]] `tx`/`rx` streams).
   *
   * Samples a real 8N1 `serialTx` bitstream from the DUT UART at `divisor` target cycles/bit and emits 1 ASCII byte flit
   * (`tx.flit[7:0]`) per completed character to the Host Console Bridge; serializes Host->Target `rx.flit[7:0]` bytes
@@ -129,3 +129,37 @@ object FameUartBridge
       }
     }
 end FameUartBridge
+
+/** Syntheke-elaboratable IO for [[FameUartBridgeSyntheke]] matching [[FameClockProtocol]], [[FameResetProtocol]],
+  * [[FameUartSerialProtocol]], and split [[FameFlitStreamProtocol]] (`tx`/`rx`) port-for-port in
+  * `syntheke.circt.Elaborator`.
+  */
+class FameUartBridgeSynthekeIO(p: FameUartBridgeParam) extends HWBundle(p):
+  val clock  = Flipped(new FameClockBundle)
+  val reset  = Flipped(new FameResetBundle)
+  val serial = Flipped(new FameUartSerialBundle)
+  val tx     = Aligned(new FameFlitStreamBundle(p.flitWidth))
+  val rx     = Flipped(new FameFlitStreamBundle(p.flitWidth))
+
+@generator
+object FameUartBridgeSyntheke
+    extends Generator[
+      FameUartBridgeParam,
+      FameUartBridgeLayers,
+      FameUartBridgeSynthekeIO,
+      FameUartBridgeProbe
+    ]:
+  def architecture(p: FameUartBridgeParam) =
+    val io   = summon[Interface[FameUartBridgeSynthekeIO]]
+    val uart = FameUartBridge.instantiate(p)
+    uart.io.clock    := io.clock.clock
+    uart.io.reset    := io.reset.reset
+    uart.io.serialTx := io.serial.tx
+    io.serial.rx     := uart.io.serialRx
+    io.tx.valid      := uart.io.tx.valid
+    uart.io.tx.ready := io.tx.ready
+    io.tx.flit       := uart.io.tx.flit
+    uart.io.rx.valid := io.rx.valid
+    io.rx.ready      := uart.io.rx.ready
+    uart.io.rx.flit  := io.rx.flit
+end FameUartBridgeSyntheke

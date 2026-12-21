@@ -1390,23 +1390,36 @@ object ZoomieRtlAligner:
         Some((rAfterRst, fAfterRst))
       else None
 
-    val baseBadStates   = checkableStates.filter { rIdx =>
+    val baseBadStates    = checkableStates.filter { rIdx =>
       val powOk = rtlTs.states(rIdx).initVal == evalMappingBit(mappings(rIdx), fpgaInitBits)
       val rstOk = resetStepPair.exists { case (rAfterRst, fAfterRst) =>
         rAfterRst(rIdx) == evalMappingBit(mappings(rIdx), fAfterRst)
       }
       !powOk && !rstOk
     }
-    val baseBadReplicas = distinctReplicas.exists { case (repIdx, primIdx) =>
+    val badReplicaPairs  = distinctReplicas.filter { case (repIdx, primIdx) =>
       val powOk = fpgaTs.states(repIdx).initVal == fpgaTs.states(primIdx).initVal
       val rstOk = resetStepPair.exists { case (_, fAfterRst) => fAfterRst(repIdx) == fAfterRst(primIdx) }
       !powOk && !rstOk
     }
+    val baseBadReplicas  = badReplicaPairs.nonEmpty
+    val badRepIdxSet     = badReplicaPairs.map(_._1).toSet
+    val baseBadRepStates = checkableStates.filter { rIdx =>
+      mappings(rIdx) match
+        case RtlBitMapping.Direct(_, _, reps)   =>
+          reps.exists(rn => fpgaTs.stateIndex.get(rn).exists(badRepIdxSet.contains))
+        case RtlBitMapping.Inverted(_, _, reps) =>
+          reps.exists(rn => fpgaTs.stateIndex.get(rn).exists(badRepIdxSet.contains))
+        case _                                  => false
+    }
+    val allBaseBad       =
+      if baseBadReplicas && baseBadRepStates.isEmpty && baseBadStates.isEmpty then checkableStates
+      else (baseBadStates ++ baseBadRepStates).distinct
 
     val invVec = inductiveInvGroups.toVector
     if diffNames.isEmpty then
-      val provenInvs = if baseBadStates.isEmpty && !baseBadReplicas then invVec else Vector.empty
-      return (checkableOuts.size, checkableStates.size - baseBadStates.size, baseBadStates, None, provenInvs)
+      val provenInvs = if allBaseBad.isEmpty then invVec else Vector.empty
+      return (checkableOuts.size, checkableStates.size - allBaseBad.size, allBaseBad, None, provenInvs)
 
     val anyDiff = if diffNames.size == 1 then diffNames.head else s"(or ${diffNames.mkString(" ")})"
     sb.append(s"(assert $anyDiff)\n")
@@ -1418,16 +1431,15 @@ object ZoomieRtlAligner:
     val res = Z3SmtRunner.run(sb.toString(), cfg.z3Path, cfg.z3TimeoutMs)
     res.status match
       case "unsat"                        =>
-        if baseBadStates.isEmpty && !baseBadReplicas then
-          (checkableOuts.size, checkableStates.size, Vector.empty, None, invVec)
+        if allBaseBad.isEmpty then (checkableOuts.size, checkableStates.size, Vector.empty, None, invVec)
         else
-          // Inductive step held, but power-on base case failed on `baseBadStates` / replicas!
-          (checkableOuts.size, checkableStates.size - baseBadStates.size, baseBadStates, None, Vector.empty)
+          // Inductive step held, but power-on base case failed on `baseBadStates` / mismatched-init replicas!
+          (checkableOuts.size, checkableStates.size - allBaseBad.size, allBaseBad, None, Vector.empty)
       case "sat"                          =>
         val fStCE     = Array.tabulate(fpgaTs.states.size)(i => res.model.getOrElse(s"fs_$i", false))
         val inCE      = Array.tabulate(uniqueRtlIns.size)(g => res.model.getOrElse(s"in_$g", false))
         val stepBadSt = checkableStates.filter(rIdx => res.model.getOrElse(s"diff_s_$rIdx", false))
-        val badSt     = (stepBadSt ++ baseBadStates).distinct
+        val badSt     = (stepBadSt ++ allBaseBad).distinct
         val badO      = checkableOuts.indices.count(k => res.model.getOrElse(s"diff_o_$k", false))
         // Never emit unproven invariants when the inductive query returned `sat`!
         (checkableOuts.size - badO, checkableStates.size - badSt.size, badSt, Some((fStCE, inCE)), Vector.empty)
@@ -1560,7 +1572,8 @@ object ZoomieBmcInverter:
     windowInputs: Vector[Array[Boolean]], // indexed by cycle t=0..W-1; each array aligns with `rtlMap.sharedInputs`
     z3Path:       Option[String] = None,
     maxK:         Int = 16,
-    z3TimeoutMs:  Int = 30000
+    z3TimeoutMs:  Int = 30000,
+    fpgaBbInputs: Vector[Map[String, Boolean]] = Vector.empty
   ): ZoomieInvertedRtlState =
     val numRtlS = rtlTs.states.size
     val t0Rtl   = Array.tabulate(numRtlS)(i => ZoomieRtlAligner.evalMappingBit(rtlMap.mappings(i), t0FpgaState))
@@ -1579,8 +1592,16 @@ object ZoomieBmcInverter:
       }
       return ZoomieInvertedRtlState(t0Rtl, emptyReports)
 
-    // 1. Forward-simulate physical `fpgaTs` over `[0 .. simW-1]` to obtain exact ground-truth outputs & mapped states
-    val simW      = math.min(windowInputs.size, math.max(maxK, 2))
+    // 1. Check whether `fpgaTs` has any unmapped `bb:` BRAM cutpoints absent from `windowInputs`/`fpgaBbInputs`.
+    val simW               = math.min(windowInputs.size, math.max(maxK, 2))
+    val mappedFpgaInSet    = rtlMap.sharedInputs.map(_._2).toSet
+    val unmappedFpgaBbIdxs = fpgaTs.inputs.indices.filter { fi =>
+      !mappedFpgaInSet.contains(fi) && fpgaTs.inputs(fi).startsWith("bb:") &&
+      (0 until simW).exists(t => t >= fpgaBbInputs.size || !fpgaBbInputs(t).contains(fpgaTs.inputs(fi)))
+    }.toSet
+
+    // Forward-simulate physical `fpgaTs` over `[0 .. simW-1]` (exact when no unmapped `bb:` cutpoints are missing;
+    // when unmapped `bb:` cutpoints exist, `invertIsland` unrolls `fpgaTs` symbolically alongside `rtlTs`!).
     val fpgaSim   = new BitSimEvaluator(fpgaTs)
     val fpgaTrace = Array.ofDim[Array[Boolean]](simW + 1)
     val outTrace  = Array.ofDim[Array[Boolean]](simW)
@@ -1594,6 +1615,10 @@ object ZoomieBmcInverter:
             case Some(foldedV) => foldedV
             case None          => if sIdx < windowInputs(t).length then windowInputs(t)(sIdx) else false
         fIn(fi) = v
+      if t < fpgaBbInputs.size then
+        for (bbName, bbVal) <- fpgaBbInputs(t) do
+          val fi = fpgaTs.inputs.indexOf(bbName)
+          if fi >= 0 then fIn(fi) = bbVal
       val (fNext, fOut) = fpgaSim.stepSingle(fIn, fpgaTrace(t))
       fpgaTrace(t + 1) = fNext
       outTrace(t) = fOut
@@ -1602,11 +1627,15 @@ object ZoomieBmcInverter:
     val reports = rtlMap.retimingIslands.map { island =>
       invertIsland(
         rtlTs = rtlTs,
+        fpgaTs = fpgaTs,
         rtlMap = rtlMap,
         island = island,
+        t0FpgaState = t0FpgaState,
         fpgaTrace = fpgaTrace,
         outTrace = outTrace,
         windowInputs = windowInputs,
+        fpgaBbInputs = fpgaBbInputs,
+        symbolicFpgaBb = unmappedFpgaBbIdxs.nonEmpty,
         maxK = math.min(maxK, simW),
         z3Path = z3Path,
         z3TimeoutMs = z3TimeoutMs
@@ -1619,15 +1648,19 @@ object ZoomieBmcInverter:
     ZoomieInvertedRtlState(t0Rtl, reports)
 
   private def invertIsland(
-    rtlTs:        BooleanTransitionSystem,
-    rtlMap:       ZoomieRtlMap,
-    island:       RetimingIsland,
-    fpgaTrace:    Array[Array[Boolean]],
-    outTrace:     Array[Array[Boolean]],
-    windowInputs: Vector[Array[Boolean]],
-    maxK:         Int,
-    z3Path:       Option[String],
-    z3TimeoutMs:  Int
+    rtlTs:          BooleanTransitionSystem,
+    fpgaTs:         BooleanTransitionSystem,
+    rtlMap:         ZoomieRtlMap,
+    island:         RetimingIsland,
+    t0FpgaState:    Array[Boolean],
+    fpgaTrace:      Array[Array[Boolean]],
+    outTrace:       Array[Array[Boolean]],
+    windowInputs:   Vector[Array[Boolean]],
+    fpgaBbInputs:   Vector[Map[String, Boolean]],
+    symbolicFpgaBb: Boolean,
+    maxK:           Int,
+    z3Path:         Option[String],
+    z3TimeoutMs:    Int
   ): IslandBmcReport =
     if maxK <= 0 || windowInputs.isEmpty then
       return IslandBmcReport(
@@ -1639,10 +1672,11 @@ object ZoomieBmcInverter:
         Map.empty
       )
 
-    val islandSet     = island.rtlStateIndices.toSet
-    val rtlInToShared = rtlMap.sharedInputs.zipWithIndex.map { case ((ri, _, _), sIdx) => ri -> sIdx }.toMap
-    val outNameToPair = rtlMap.sharedOutputs.map { case (rO, fO, name) => name -> (rO, fO) }.toMap
-    val obsOutPairs   = island.observedOutputs.flatMap(outNameToPair.get)
+    val islandSet      = island.rtlStateIndices.toSet
+    val rtlInToShared  = rtlMap.sharedInputs.zipWithIndex.map { case ((ri, _, _), sIdx) => ri -> sIdx }.toMap
+    val fpgaInToShared = rtlMap.sharedInputs.zipWithIndex.map { case ((ri, fi, _), sIdx) => fi -> (ri, sIdx) }.toMap
+    val outNameToPair  = rtlMap.sharedOutputs.map { case (rO, fO, name) => name -> (rO, fO) }.toMap
+    val obsOutPairs    = island.observedOutputs.flatMap(outNameToPair.get)
 
     // Adaptive k-widening: k = 2, 4, 8, ... until unique model (or maxK reached)
     val kSchedule =
@@ -1656,14 +1690,68 @@ object ZoomieBmcInverter:
 
     var bestReport = IslandBmcReport(island.islandId, island.rtlStateIndices.size, 0, false, false, Map.empty)
 
+    def mappingSymExpr(m: RtlBitMapping, t: Int): String =
+      if !symbolicFpgaBb then if ZoomieRtlAligner.evalMappingBit(m, fpgaTrace(t)) then "true" else "false"
+      else
+        def fBit(fi: Int): String =
+          if t == 0 then if t0FpgaState(fi) then "true" else "false" else s"fs_t${t}_$fi"
+        m match
+          case RtlBitMapping.Direct(fi, _, _)             => fBit(fi)
+          case RtlBitMapping.Inverted(fi, _, _)           => s"(not ${fBit(fi)})"
+          case RtlBitMapping.Const(v)                     => if v then "true" else "false"
+          case RtlBitMapping.BoolDecode(fis, _, minterms) =>
+            if minterms.isEmpty then "false"
+            else
+              val clauses = minterms.map { m =>
+                val lits = fis.zipWithIndex.map { case (fi, bi) =>
+                  if ((m >>> bi) & 1) != 0 then fBit(fi) else s"(not ${fBit(fi)})"
+                }
+                if lits.size == 1 then lits.head else s"(and ${lits.mkString(" ")})"
+              }
+              if clauses.size == 1 then clauses.head else s"(or ${clauses.mkString(" ")})"
+          case _                                          => "false"
+
     for k <- kSchedule if !bestReport.uniqueModel do
       val sb = new StringBuilder
       sb.append("(set-logic QF_UF)\n")
       // Declare symbolic initial RTL state bits ONLY for this local retiming island
       for rIdx <- island.rtlStateIndices do sb.append(s"(declare-const r_t0_$rIdx Bool)\n")
 
-      // Unroll island RTL logic for t = 0 .. k-1
+      // Unroll island RTL logic (and symbolic `fpgaTs` when unmapped `bb:` BRAM cutpoints exist) for t = 0 .. k-1
       for t <- 0 until k do
+        if symbolicFpgaBb then
+          val fRoots = mutable.ArrayBuffer.empty[Int]
+          for (_, fOutIdx) <- obsOutPairs do fRoots += fpgaTs.outputs(fOutIdx)._2
+          for fi <- fpgaTs.states.indices do fRoots += fpgaTs.nextStates(fi)
+          val fBbIns = ZoomieRtlAligner
+            .inputConeOf(fpgaTs, fRoots)
+            .filter(fi => !fpgaInToShared.contains(fi) && fpgaTs.inputs(fi).startsWith("bb:"))
+          for fi <- fBbIns.toVector.sorted do
+            if t >= fpgaBbInputs.size || !fpgaBbInputs(t).contains(fpgaTs.inputs(fi)) then
+              sb.append(s"(declare-const fpga_bb_in_t${t}_$fi Bool)\n")
+          ZoomieRtlAligner.emitDagSmt(
+            sb = sb,
+            ts = fpgaTs,
+            roots = fRoots,
+            prefix = s"fn_t$t",
+            inputExpr = fi =>
+              fpgaInToShared.get(fi) match
+                case Some((ri, sIdx))            =>
+                  val v = rtlMap.foldedShellInputs.getOrElse(
+                    ri,
+                    if sIdx < windowInputs(t).length then windowInputs(t)(sIdx) else false
+                  )
+                  if v then "true" else "false"
+                case None if fBbIns.contains(fi) =>
+                  if t < fpgaBbInputs.size && fpgaBbInputs(t).contains(fpgaTs.inputs(fi)) then
+                    if fpgaBbInputs(t)(fpgaTs.inputs(fi)) then "true" else "false"
+                  else s"fpga_bb_in_t${t}_$fi"
+                case None                        => "false",
+            stateExpr = fi => if t == 0 then (if t0FpgaState(fi) then "true" else "false") else s"fs_t${t}_$fi"
+          )
+          for fi <- fpgaTs.states.indices do
+            sb.append(s"(define-fun fs_t${t + 1}_$fi () Bool fn_t${t}_${fpgaTs.nextStates(fi)})\n")
+
         val roots = mutable.ArrayBuffer.empty[Int]
         for rIdx <- island.rtlStateIndices do roots += rtlTs.nextStates(rIdx)
         for mIdx <- island.observedMappedStates do roots += rtlTs.nextStates(mIdx)
@@ -1692,20 +1780,20 @@ object ZoomieBmcInverter:
                   case _                                           => "false",
           stateExpr = ri =>
             if islandSet.contains(ri) then s"r_t${t}_$ri"
-            else
-              val concrete = ZoomieRtlAligner.evalMappingBit(rtlMap.mappings(ri), fpgaTrace(t))
-              if concrete then "true" else "false"
+            else mappingSymExpr(rtlMap.mappings(ri), t)
         )
 
-        // Constrain observed outputs at cycle t to match exact hardware trace
+        // Constrain observed outputs at cycle t to match hardware trace (exact or symbolic under unmapped `bb:`)
         for (rOutIdx, fOutIdx) <- obsOutPairs do
-          val gold = if outTrace(t)(fOutIdx) then "true" else "false"
+          val gold =
+            if symbolicFpgaBb then s"fn_t${t}_${fpgaTs.outputs(fOutIdx)._2}"
+            else if outTrace(t)(fOutIdx) then "true"
+            else "false"
           sb.append(s"(assert (= n_t${t}_${rtlTs.outputs(rOutIdx)._2} $gold))\n")
 
-        // Constrain observed mapped RTL next-states at cycle t+1 to match exact hardware trace via Phi
+        // Constrain observed mapped RTL next-states at cycle t+1 to match hardware trace via Phi
         for mIdx <- island.observedMappedStates do
-          val goldNext =
-            if ZoomieRtlAligner.evalMappingBit(rtlMap.mappings(mIdx), fpgaTrace(t + 1)) then "true" else "false"
+          val goldNext = mappingSymExpr(rtlMap.mappings(mIdx), t + 1)
           sb.append(s"(assert (= n_t${t}_${rtlTs.nextStates(mIdx)} $goldNext))\n")
 
         // Bind island states for t + 1

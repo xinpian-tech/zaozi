@@ -317,12 +317,12 @@ object GoldenGatePassSpec extends TestSuite:
     test(
       "1. CoerceAsyncToSyncResetPass: recursive Bundle/Vector in DUT subtree, rejects BlackBox asyncreset, emits OM"
     ):
-      // 1a. HostTop (above DUT) keeps its own asyncreset untouched; DutSub (DUT root) recursively coerces Bundle + Vector + regreset
+      // 1a. HostTop (above DUT) keeps its own asyncreset untouched; DutSub -> DutLeaf subtree recursively coerces Bundle + Vector + regreset
       withContext:
         val mlirText =
           """module {
             |  firrtl.circuit "HostTop" {
-            |    firrtl.module @DutSub(
+            |    firrtl.module @DutLeaf(
             |      in %clock: !firrtl.clock,
             |      in %ctrl: !firrtl.bundle<arst: asyncreset, vecRst: vector<asyncreset, 2>>,
             |      in %d: !firrtl.uint<8>,
@@ -334,23 +334,46 @@ object GoldenGatePassSpec extends TestSuite:
             |      firrtl.matchingconnect %r, %d : !firrtl.uint<8>
             |      firrtl.matchingconnect %q, %r : !firrtl.uint<8>
             |    }
+            |    firrtl.module @DutSub(
+            |      in %clock: !firrtl.clock,
+            |      in %arst: !firrtl.asyncreset,
+            |      in %d: !firrtl.uint<8>,
+            |      out %q: !firrtl.uint<8>
+            |    ) attributes {convention = #firrtl<convention scalarized>} {
+            |      %l_clk, %l_ctrl, %l_d, %l_q = firrtl.instance leaf @DutLeaf(
+            |        in clock: !firrtl.clock,
+            |        in ctrl: !firrtl.bundle<arst: asyncreset, vecRst: vector<asyncreset, 2>>,
+            |        in d: !firrtl.uint<8>,
+            |        out q: !firrtl.uint<8>
+            |      )
+            |      firrtl.matchingconnect %l_clk, %clock : !firrtl.clock
+            |      %l_arst = firrtl.subfield %l_ctrl[arst] : !firrtl.bundle<arst: asyncreset, vecRst: vector<asyncreset, 2>>
+            |      %l_vec = firrtl.subfield %l_ctrl[vecRst] : !firrtl.bundle<arst: asyncreset, vecRst: vector<asyncreset, 2>>
+            |      %l_v0 = firrtl.subindex %l_vec[0] : !firrtl.vector<asyncreset, 2>
+            |      %l_v1 = firrtl.subindex %l_vec[1] : !firrtl.vector<asyncreset, 2>
+            |      firrtl.matchingconnect %l_arst, %arst : !firrtl.asyncreset
+            |      firrtl.matchingconnect %l_v0, %arst : !firrtl.asyncreset
+            |      firrtl.matchingconnect %l_v1, %arst : !firrtl.asyncreset
+            |      firrtl.matchingconnect %l_d, %d : !firrtl.uint<8>
+            |      firrtl.matchingconnect %q, %l_q : !firrtl.uint<8>
+            |    }
             |    firrtl.module @HostTop(
             |      in %hostClk: !firrtl.clock,
             |      in %hostArst: !firrtl.asyncreset,
-            |      in %dutCtrl: !firrtl.bundle<arst: uint<1>, vecRst: vector<uint<1>, 2>>,
             |      in %d: !firrtl.uint<8>,
             |      out %q: !firrtl.uint<8>
             |    ) attributes {convention = #firrtl<convention scalarized>} {
             |      %c0 = firrtl.constant 0 : !firrtl.uint<8>
             |      %hr = firrtl.regreset %hostClk, %hostArst, %c0 {resetType = 1 : i32} : !firrtl.clock, !firrtl.asyncreset, !firrtl.uint<8>, !firrtl.uint<8>
             |      firrtl.matchingconnect %hr, %d : !firrtl.uint<8>
-            |      %d_clk, %d_ctrl, %d_d, %d_q = firrtl.instance dut @DutSub(
+            |      %d_clk, %d_arst, %d_d, %d_q = firrtl.instance dut @DutSub(
             |        in clock: !firrtl.clock,
-            |        in ctrl: !firrtl.bundle<arst: asyncreset, vecRst: vector<asyncreset, 2>>,
+            |        in arst: !firrtl.asyncreset,
             |        in d: !firrtl.uint<8>,
             |        out q: !firrtl.uint<8>
             |      )
             |      firrtl.matchingconnect %d_clk, %hostClk : !firrtl.clock
+            |      firrtl.matchingconnect %d_arst, %hostArst : !firrtl.asyncreset
             |      firrtl.matchingconnect %d_d, %hr : !firrtl.uint<8>
             |      firrtl.matchingconnect %q, %d_q : !firrtl.uint<8>
             |    }
@@ -362,12 +385,12 @@ object GoldenGatePassSpec extends TestSuite:
         val ir       = printIr(root)
         // HostTop keeps its own asyncreset untouched
         assert(ir.contains("in %hostArst: !firrtl.asyncreset"))
-        // DutSub's Bundle & Vector asyncreset fields are recursively coerced to uint<1>
+        // DutLeaf's Bundle & Vector asyncreset fields are recursively coerced to uint<1>
         assert(ir.contains("in %ctrl: !firrtl.bundle<arst: uint<1>, vecRst: vector<uint<1>, 2>>"))
         // Native FAME OM @FameCoercedReset emitted inside circuit
         assert(ir.contains("firrtl.class @FameCoercedReset"))
         val om       = FameOm.readFromCircuit(FirrtlIrUtils.findCircuit(root))
-        assert(om.coercedResets.map(_.portPath).toSet == Set("ctrl.arst", "ctrl.vecRst[0]", "ctrl.vecRst[1]"))
+        assert(om.coercedResets.map(_.portPath).toSet == Set("arst", "ctrl.arst", "ctrl.vecRst[0]", "ctrl.vecRst[1]"))
 
       // 1b. Verilog BlackBox (`firrtl.extmodule`) inside DUT subtree with asyncreset must fail loudly
       withContext:

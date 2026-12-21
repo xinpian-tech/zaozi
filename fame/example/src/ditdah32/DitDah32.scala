@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: 2025-2026 DitDah32 Authors / Zaozi Contributors
 package com.vowstar.ditdah32
 
 import me.jiuyang.zaozi.*

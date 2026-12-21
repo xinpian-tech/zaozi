@@ -29,7 +29,8 @@ final case class ResolvedProbe[T](
   resolvedValue:     Value,
   layerPath:         Vector[String],
   rootClockPort:     String,
-  innerType: Type):
+  innerType:         Type,
+  alternativeTags: Vector[(String, T)] = Vector.empty):
   def instancePath: String = FirrtlIrUtils.formatInstancePath(topName, instancePathSteps)
 
 /** Modern CIRCT FIRRTL-Probe hierarchical observation utility (replaces legacy FireSim `BridgeTopWiring`).
@@ -47,14 +48,40 @@ final case class ResolvedProbe[T](
 object ProbeWiringHelper:
 
   private final case class PropagatedProbe[T](
-    tag:            T,
-    sourceModule:   String,
-    relInstPath:    Vector[FirrtlIrUtils.InstancePathStep],
+    tag:             T,
+    sourceModule:    String,
+    relInstPath:     Vector[FirrtlIrUtils.InstancePathStep],
+    portName:        String,
+    localClockPort:  String,
+    layerPath:       Vector[String],
+    innerType:       Type,
+    probeType:       Type,
+    alternativeTags: Vector[(String, T)] = Vector.empty)
+
+  private final case class PlannedPort(
     portName:       String,
     localClockPort: String,
     layerPath:      Vector[String],
     innerType:      Type,
     probeType:      Type)
+
+  private def mergeLayersOrThrow(
+    instLayers: Vector[String],
+    childLayer: Vector[String],
+    iName:      String,
+    mName:      String,
+    portName:   String,
+    sourceMod:  String
+  ): Vector[String] =
+    if instLayers.isEmpty then childLayer
+    else if childLayer.isEmpty then instLayers
+    else if childLayer.startsWith(instLayers) then childLayer
+    else if instLayers.startsWith(childLayer) then instLayers
+    else
+      throw new IllegalStateException(
+        s"ProbeWiringHelper: incompatible sibling layers @${instLayers.mkString("::@")} (enclosing instance '$iName' in '$mName') and @${childLayer
+            .mkString("::@")} (probe '$portName' from '$sourceMod')"
+      )
 
   private def probeTypeFor(
     innerType: Type,
@@ -66,13 +93,77 @@ object ProbeWiringHelper:
     if layerPath.isEmpty then innerType.getRef(forceable = false)
     else innerType.getRef(forceable = false, layers = layerPath)
 
-  /** Routes every `ProbeSource` up to `Top` via FIRRTL Probes and resolves them into normal SSA values inside `Top`.
-    *
-    * If a source is already directly inside `Top` itself (e.g. standalone single-module test), returns its signal value
-    * directly (or after hoisting if inside a layerblock? Wait: if inside a layerblock of `Top`, `Top` itself enables
-    * the layer or exposes it). For normal hierarchical designs where `DUT` is instantiated inside `Top`, `Top` receives
-    * `firrtl.ref.resolve` results cleanly outside `DUT`.
+  /** Read-only zero-mutation preflight verifying `firrtl.instance_choice` symmetry (including `localClockPort`), strict
+    * clock traceability, and layer compatibility across all modules before mutating any IR.
     */
+  private def preflightCheck[T](
+    graph:      InstanceGraph,
+    srcByMod:   Map[String, Seq[ProbeSource[T]]],
+    portPrefix: String
+  )(
+    using Arena,
+    Context
+  ): Unit =
+    val planned = mutable.HashMap.empty[String, Vector[PlannedPort]]
+    for modOp <- graph.postorderModules do
+      val mName  = FirrtlIrUtils.moduleName(modOp)
+      val isTop  = mName == graph.topName
+      val ns     = ModuleNamespace.fromModule(modOp)
+      val outBuf = mutable.ArrayBuffer.empty[PlannedPort]
+
+      for src <- srcByMod.getOrElse(mName, Seq.empty) do
+        val innerTpe = src.signal.getType
+        val pTpe     = probeTypeFor(innerTpe, src.layerPath)
+        if !isTop then
+          val pName = ns.newName(s"$portPrefix${FirrtlIrUtils.sanitizeIdentFragment(src.suggestedName)}")
+          outBuf += PlannedPort(pName, src.localClockPort, src.layerPath, innerTpe, pTpe)
+
+      for (instOp, step) <- graph.indexedInstancesIn(modOp) do
+        val iName       = step.name
+        val targetMods  = FirrtlIrUtils.instanceTargetModules(instOp).distinct
+        val targetPlans = targetMods.map(tm => tm -> planned.getOrElse(tm, Vector.empty))
+        val childPlans  =
+          if instOp.getName.str == "firrtl.instance_choice" then
+            val nonEmpty = targetPlans.filter(_._2.nonEmpty)
+            if nonEmpty.isEmpty then Vector.empty
+            else
+              val refPlans = nonEmpty.head._2
+              val allMatch = targetPlans.forall { case (_, ps) =>
+                ps.size == refPlans.size && ps.zip(refPlans).forall { case (a, b) =>
+                  a.portName == b.portName &&
+                  a.layerPath == b.layerPath &&
+                  a.localClockPort == b.localClockPort &&
+                  a.probeType.equal(b.probeType)
+                }
+              }
+              if !allMatch then
+                throw new IllegalStateException(
+                  s"ProbeWiringHelper: firrtl.instance_choice '$iName' in module '$mName' has asymmetric probe ports across target modules ${targetMods
+                      .mkString(", ")} (all alternatives must expose matching portName, layerPath, localClockPort, and probeType)"
+                )
+              refPlans
+          else targetPlans.headOption.map(_._2).getOrElse(Vector.empty)
+
+        if childPlans.nonEmpty then
+          val instLayers = FirrtlIrUtils.enclosingLayerPath(instOp)
+          val safeIName  = FirrtlIrUtils.sanitizeIdentFragment(iName)
+          for cp <- childPlans do
+            val parentClk = graph
+              .traceClockThroughInstanceStrict(modOp, instOp, cp.localClockPort)
+              .getOrElse(
+                throw new IllegalStateException(
+                  s"ProbeWiringHelper: unable to strictly trace clock port '${cp.localClockPort}' on instance '$iName' in module '$mName' to a parent clock port"
+                )
+              )
+            val outLayer  = mergeLayersOrThrow(instLayers, cp.layerPath, iName, mName, cp.portName, targetMods.head)
+            val outPTpe   = probeTypeFor(cp.innerType, outLayer)
+            if !isTop then
+              val pName = ns.newName(s"${portPrefix}${safeIName}_${cp.portName.stripPrefix(portPrefix)}")
+              outBuf += PlannedPort(pName, parentClk, outLayer, cp.innerType, outPTpe)
+
+      if !isTop && outBuf.nonEmpty then planned(mName) = outBuf.toVector
+
+  /** Routes every `ProbeSource` up to `Top` via FIRRTL Probes and resolves them into normal SSA values inside `Top`. */
   def exposeAndResolveInTop[T](
     circuit:    Operation,
     sources:    Seq[ProbeSource[T]],
@@ -85,6 +176,7 @@ object ProbeWiringHelper:
 
     val graph       = InstanceGraph.build(circuit)
     val srcByMod    = sources.groupBy(_.moduleName)
+    preflightCheck(graph, srcByMod, portPrefix)
     val modProbes   = mutable.HashMap.empty[String, Vector[PropagatedProbe[T]]]
     val resolvedTop = mutable.ArrayBuffer.empty[ResolvedProbe[T]]
     val loc         = FirrtlIrUtils.unknownLoc
@@ -169,18 +261,27 @@ object ProbeWiringHelper:
             if nonEmpty.isEmpty then Vector.empty
             else
               val refProps = nonEmpty.head._2
-              val refSig   = refProps.map(cp => (cp.portName, cp.layerPath, cp.localClockPort))
               val allMatch = targetProps.forall { case (_, ps) =>
                 ps.size == refProps.size && ps.zip(refProps).forall { case (a, b) =>
-                  a.portName == b.portName && a.layerPath == b.layerPath && a.probeType.equal(b.probeType)
+                  a.portName == b.portName &&
+                  a.layerPath == b.layerPath &&
+                  a.localClockPort == b.localClockPort &&
+                  a.probeType.equal(b.probeType)
                 }
               }
               if !allMatch then
                 throw new IllegalStateException(
                   s"ProbeWiringHelper: firrtl.instance_choice '$iName' in module '$mName' has asymmetric probe ports across target modules ${targetMods
-                      .mkString(", ")} (all alternatives must expose matching probe signatures)"
+                      .mkString(", ")} (all alternatives must expose matching portName, layerPath, localClockPort, and probeType)"
                 )
-              refProps
+              // Preserve `(sourceModule, tag)` metadata for all non-head alternatives alongside the primary probe
+              refProps.zipWithIndex.map { case (rp, idx) =>
+                val extraAlts = nonEmpty.tail.flatMap { case (_, altPs) =>
+                  val ap = altPs(idx)
+                  (ap.sourceModule, ap.tag) +: ap.alternativeTags
+                }
+                rp.copy(alternativeTags = rp.alternativeTags ++ extraAlts)
+              }
           else targetProps.headOption.map(_._2).getOrElse(Vector.empty)
         if childProps.nonEmpty then
           val instBlock      = instOp.getBlock
@@ -203,16 +304,7 @@ object ProbeWiringHelper:
             val childProbeVal = newInst.getResult((oldResCount + idx).toLong)
             val parentClk     = resolvedClocks(idx)
             val newPath       = step +: cp.relInstPath
-            val outLayer      =
-              if instLayers.isEmpty then cp.layerPath
-              else if cp.layerPath.isEmpty then instLayers
-              else if cp.layerPath.startsWith(instLayers) then cp.layerPath
-              else if instLayers.startsWith(cp.layerPath) then instLayers
-              else
-                throw new IllegalStateException(
-                  s"ProbeWiringHelper: incompatible sibling layers @${instLayers.mkString("::@")} (enclosing instance '$iName' in '$mName') and @${cp.layerPath
-                      .mkString("::@")} (probe '${cp.portName}' from '${cp.sourceModule}')"
-                )
+            val outLayer      = mergeLayersOrThrow(instLayers, cp.layerPath, iName, mName, cp.portName, cp.sourceModule)
             val outPTpe       = probeTypeFor(cp.innerType, outLayer)
             val srcRef        =
               if outLayer != cp.layerPath then FirrtlIrUtils.emitRefCast(instBlock, childProbeVal, outPTpe, loc)
@@ -251,7 +343,8 @@ object ProbeWiringHelper:
                 resolvedValue = resVal,
                 layerPath = outLayer,
                 rootClockPort = parentClk,
-                innerType = cp.innerType
+                innerType = cp.innerType,
+                alternativeTags = cp.alternativeTags
               )
             else
               // Non-top module: `firrtl.ref.define` directly onto the module's probe output port preserves the child's
@@ -267,7 +360,8 @@ object ProbeWiringHelper:
                 localClockPort = parentClk,
                 layerPath = outLayer,
                 innerType = cp.innerType,
-                probeType = outPTpe
+                probeType = outPTpe,
+                alternativeTags = cp.alternativeTags
               )
 
       if !isTop && outBuf.nonEmpty then modProbes(mName) = outBuf.toVector

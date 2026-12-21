@@ -7,7 +7,7 @@ import me.jiuyang.zaozi.fame.ir.{FirrtlIrUtils, FirrtlTypeAlgebra, InstanceGraph
 import me.jiuyang.zaozi.fame.om.{FameCoercedResetRecord, FameOm}
 
 import org.llvm.circt.scalalib.capi.dialect.firrtl.{FirrtlDirection, TypeApi as FirrtlTypeApi, given}
-import org.llvm.mlir.scalalib.capi.ir.{Context, Operation, OperationApi, Type, given}
+import org.llvm.mlir.scalalib.capi.ir.{Context, Operation, OperationApi, Type, Value, given}
 import org.llvm.mlir.scalalib.capi.support.given
 
 import java.lang.foreign.Arena
@@ -113,8 +113,7 @@ final class CoerceAsyncToSyncResetPass(
     // 1c. Reject instance_choice mixing DUT and non-DUT targets with async/abstract resets, and reject parent wrappers
     //     that touch composite Bundle/Vector/Probe async/abstract reset ports of `dutRoot` before mutating IR.
     for modOp <- FirrtlIrUtils.firrtlModules(circuit) do
-      val inDut        = dutModSet.contains(FirrtlIrUtils.moduleName(modOp))
-      val compPortPtrs = mutable.HashSet.empty[Long]
+      val inDut = dutModSet.contains(FirrtlIrUtils.moduleName(modOp))
       for
         op <- FirrtlIrUtils.walkPreOrder(modOp)
         if op.getName.str == "firrtl.instance" || op.getName.str == "firrtl.instance_choice"
@@ -135,16 +134,9 @@ final class CoerceAsyncToSyncResetPass(
             val res = op.getResult(i.toLong)
             val tpe = res.getType
             if containsAsyncOrAbstractReset(tpe) && !tpe.isAsyncReset && !tpe.isReset then
-              compPortPtrs += FirrtlIrUtils.valueKey(res)
-      if !inDut && compPortPtrs.nonEmpty then
-        for op <- FirrtlIrUtils.walkPreOrder(modOp) do
-          val usesComp = (0 until op.getNumOperands.toInt).exists(i =>
-            compPortPtrs.contains(FirrtlIrUtils.valueKey(op.getOperand(i.toLong)))
-          )
-          if usesComp then
-            throw new IllegalStateException(
-              s"CoerceAsyncToSyncResetPass (${FirrtlIrUtils.moduleName(modOp)}): wrapper uses composite Bundle/Vector/Probe async/abstract reset port via '${op.getName.str}'; scalarize wrapper boundary before coercion"
-            )
+              throw new IllegalStateException(
+                s"CoerceAsyncToSyncResetPass (${FirrtlIrUtils.moduleName(modOp)}): wrapper instantiates DUT port $i with composite Bundle/Vector/Probe async/abstract reset type; scalarize wrapper boundary before coercion"
+              )
 
     val omRecords = mutable.ArrayBuffer.empty[FameCoercedResetRecord]
 
@@ -208,7 +200,7 @@ final class CoerceAsyncToSyncResetPass(
           name = "firrtl.constant",
           location = spOp.getLocation,
           namedAttributes = Seq(
-            naApi.namedAttributeGet("value".identifierGet, bitVal.toLong.integerAttrGet(1.integerTypeGet))
+            naApi.namedAttributeGet("value".identifierGet, bitVal.toLong.integerAttrGet(1.integerTypeUnsignedGet))
           ),
           resultsTypes = Some(Seq(newTpe))
         )
@@ -317,8 +309,8 @@ final class CoerceAsyncToSyncResetPass(
         )
         blk.insertOwnedOperationBefore(instOp, newInst)
 
-        val changedSet    = changedIdxs.toSet
-        val changedInPtrs = mutable.HashSet.empty[Long]
+        val changedSet     = changedIdxs.toSet
+        val changedInByPtr = mutable.HashMap.empty[Long, (Value, Type)]
         for i <- 0 until oldTypes.size do
           val oldRes = instOp.getResult(i.toLong)
           val newRes = newInst.getResult(i.toLong)
@@ -337,18 +329,48 @@ final class CoerceAsyncToSyncResetPass(
             oldRes.replaceAllUsesOfWith(castOp.getResult(0))
           else
             oldRes.replaceAllUsesOfWith(newRes)
-            if changedSet.contains(i) then changedInPtrs += FirrtlIrUtils.valueKey(newRes)
+            if changedSet.contains(i) then changedInByPtr(FirrtlIrUtils.valueKey(newRes)) = (newRes, oldTypes(i))
 
         instOp.removeFromParent()
         instOp.destroy()
 
-        // Bridge all connects driving changed input reset ports (asyncreset/reset -> UInt<1>)
-        if changedInPtrs.nonEmpty then
-          val connOps = FirrtlIrUtils.walkPreOrder(modOp).filter { op =>
-            val nm = op.getName.str
-            (nm == "firrtl.matchingconnect" || nm == "firrtl.connect") && op.getNumOperands >= 2 &&
-            changedInPtrs.contains(FirrtlIrUtils.valueKey(op.getOperand(0)))
-          }
+        // Bridge all connects driving changed input reset ports (asyncreset/reset -> UInt<1>) AND any wrapper
+        // read-backs consuming the coerced input port (UInt<1> -> original asyncreset/reset)!
+        if changedInByPtr.nonEmpty then
+          val allWrapperOps = FirrtlIrUtils.walkPreOrder(modOp)
+          val readBackCasts = mutable.HashMap.empty[Long, Value]
+          val afterNewInst  =
+            val nxt = newInst.getNextInBlock
+            if nxt.isNull then None else Some(nxt)
+          def readBackCastFor(ptr: Long): Value =
+            readBackCasts.getOrElseUpdate(
+              ptr, {
+                val (newRes, oldT) = changedInByPtr(ptr)
+                val castName       = if oldT.isAsyncReset then "firrtl.asAsyncReset" else "firrtl.resetCast"
+                val castOp         = summon[OperationApi].operationCreate(
+                  name = castName,
+                  location = loc,
+                  resultsTypes = Some(Seq(oldT)),
+                  operands = Seq(newRes)
+                )
+                afterNewInst match
+                  case Some(nxt) => blk.insertOwnedOperationBefore(nxt, castOp)
+                  case None      => blk.appendOwnedOperation(castOp)
+                castOp.getResult(0)
+              }
+            )
+
+          val connOps = mutable.ArrayBuffer.empty[Operation]
+          for op <- allWrapperOps do
+            val nm       = op.getName.str
+            val isConn   = (nm == "firrtl.matchingconnect" || nm == "firrtl.connect") && op.getNumOperands >= 2
+            if isConn && changedInByPtr.contains(FirrtlIrUtils.valueKey(op.getOperand(0))) then connOps += op
+            // Check every operand that is NOT an LHS connect destination for read-backs of a coerced input port
+            val startIdx = if isConn && changedInByPtr.contains(FirrtlIrUtils.valueKey(op.getOperand(0))) then 1 else 0
+            for opIdx <- startIdx until op.getNumOperands.toInt do
+              val key = FirrtlIrUtils.valueKey(op.getOperand(opIdx.toLong))
+              if changedInByPtr.contains(key) then op.setOperand(opIdx.toLong, readBackCastFor(key))
+
           for cOp <- connOps do
             val lhs  = cOp.getOperand(0)
             val rhs  = cOp.getOperand(1)

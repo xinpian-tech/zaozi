@@ -255,9 +255,11 @@ module fame_ditdah32_bridge #(
   wire        dram_source_valid_w;
   wire        dram_tx_valid_w;
   wire [63:0] dram_tx_flit_w;
+  wire        dram_rx_ready_w;
   wire        uart_source_valid_w;
   wire        uart_tx_valid_w;
   wire [63:0] uart_tx_flit_w;
+  wire        uart_rx_ready_w;
   wire        tel_source_valid_w;
   wire        tel_valid_w;
   wire [63:0] tel_flit_w;
@@ -272,25 +274,29 @@ module fame_ditdah32_bridge #(
     .hostReset                      (host_reset_sw || !rst_n),
     .clockChannel_sink_valid        (clk_ch_valid),
     .clockChannel_sink_ready        (clk_ch_ready),
-    .dram_sink_valid                (1'b1),
-    .dram_sink_ready                (dram_sink_ready_w),
-    .dram_sink_bits_dramRx_valid   (dram_rx_v_drv),
-    .dram_sink_bits_dramRx_flit    (dram_rx_f_drv),
-    .uart_sink_valid                (1'b1),
-    .uart_sink_ready                (uart_sink_ready_w),
-    .uart_sink_bits_uartRx_valid   (uart_rx_v_drv),
-    .uart_sink_bits_uartRx_flit    (uart_rx_f_drv),
+    .dramRx_sink_valid              (1'b1),
+    .dramRx_sink_ready              (dram_sink_ready_w),
+    .dramRx_sink_bits_valid         (dram_rx_v_drv),
+    .dramRx_sink_bits_ready         (dram_rx_ready_w),
+    .dramRx_sink_bits_flit          (dram_rx_f_drv),
+    .uartRx_sink_valid              (1'b1),
+    .uartRx_sink_ready              (uart_sink_ready_w),
+    .uartRx_sink_bits_valid         (uart_rx_v_drv),
+    .uartRx_sink_bits_ready         (uart_rx_ready_w),
+    .uartRx_sink_bits_flit          (uart_rx_f_drv),
     .reset_sink_valid               (1'b1),
     .reset_sink_ready               (reset_sink_ready_w),
     .reset_sink_bits                (target_reset_val),
-    .dram_source_valid              (dram_source_valid_w),
-    .dram_source_ready              (clk_ch_valid && dram_tx_can_accept),
-    .dram_source_bits_dramTx_valid (dram_tx_valid_w),
-    .dram_source_bits_dramTx_flit  (dram_tx_flit_w),
-    .uart_source_valid              (uart_source_valid_w),
-    .uart_source_ready              (clk_ch_valid && uart_tx_can_accept),
-    .uart_source_bits_uartTx_valid (uart_tx_valid_w),
-    .uart_source_bits_uartTx_flit  (uart_tx_flit_w),
+    .dramTx_source_valid            (dram_source_valid_w),
+    .dramTx_source_ready            (clk_ch_valid && dram_tx_can_accept),
+    .dramTx_source_bits_valid       (dram_tx_valid_w),
+    .dramTx_source_bits_ready       (dram_tx_can_accept),
+    .dramTx_source_bits_flit        (dram_tx_flit_w),
+    .uartTx_source_valid            (uart_source_valid_w),
+    .uartTx_source_ready            (clk_ch_valid && uart_tx_can_accept),
+    .uartTx_source_bits_valid       (uart_tx_valid_w),
+    .uartTx_source_bits_ready       (uart_tx_can_accept),
+    .uartTx_source_bits_flit        (uart_tx_flit_w),
     .telemetry_source_valid         (tel_source_valid_w),
     .telemetry_source_ready         (clk_ch_valid && tel_can_accept),
     .telemetry_source_bits_valid    (tel_valid_w),
@@ -458,7 +464,7 @@ module fame_ditdah32_bridge #(
         step_rem      <= step_rem - 32'd1;
         target_cycles <= target_cycles + 32'd1;
 
-        if (dram_rx_v_drv && dram_sink_ready_w) begin
+        if (dram_rx_v_drv && dram_sink_ready_w && dram_rx_ready_w) begin
           dram_rx_rptr <= dram_rx_rptr + 7'd1;
         end
         if (dram_source_valid_w && dram_tx_valid_w && !dram_tx_full) begin
@@ -466,7 +472,7 @@ module fame_ditdah32_bridge #(
           dram_tx_wptr                   <= dram_tx_wptr + 7'd1;
         end
 
-        if (uart_rx_v_drv && uart_sink_ready_w) begin
+        if (uart_rx_v_drv && uart_sink_ready_w && uart_rx_ready_w) begin
           uart_rx_rptr <= uart_rx_rptr + 7'd1;
         end
         if (uart_source_valid_w && uart_tx_valid_w && !uart_tx_full) begin
@@ -812,16 +818,22 @@ module fame_ditdah32_bridge #(
             icap_rdwrb_r <= 1'b1;
             if (icap_rd_rem != 10'd0) begin
               if (icap_avail_w) begin
-                icap_csib_r <= 1'b0;
-                if (icap_rd_cnt < 10'd512) begin
-                  icap_rd_mem[icap_rd_wptr[8:0]] <= icap_o_w;
-                  icap_rd_wptr                   <= icap_rd_wptr + 10'd1;
-                end
-                icap_rd_rem <= icap_rd_rem - 10'd1;
-                if (icap_rd_rem == 10'd1) begin
-                  icap_csib_r  <= 1'b1;
-                  icap_gap_cnt <= 3'd3;
-                  icap_state   <= ICAP_DONE_GAP;
+                if (!icap_csib_r) begin
+                  if (icap_rd_cnt < 10'd512) begin
+                    icap_rd_mem[icap_rd_wptr[8:0]] <= icap_o_w;
+                    icap_rd_wptr                   <= icap_rd_wptr + 10'd1;
+                  end
+                  icap_rd_rem <= icap_rd_rem - 10'd1;
+                  if (icap_rd_rem == 10'd1) begin
+                    icap_csib_r  <= 1'b1;
+                    icap_gap_cnt <= 3'd3;
+                    icap_state   <= ICAP_DONE_GAP;
+                  end else begin
+                    icap_csib_r <= 1'b0;
+                  end
+                end else begin
+                  // Resuming from a `!icap_avail_w` CSIB=1 stall: re-assert CSIB=0 1 cycle before sampling `icap_o_w`
+                  icap_csib_r <= 1'b0;
                 end
               end else begin
                 icap_csib_r <= 1'b1;
@@ -1088,7 +1100,7 @@ module fame_ditdah32_bridge #(
             s_axil_rdata <= icap_rd_mem[icap_rd_rptr[8:0]];
             if (icap_rd_cnt != 10'd0) icap_rd_rptr <= icap_rd_rptr + 10'd1;
           end
-          8'h90: s_axil_rdata <= {4'd0, icap_rd_cnt, icap_wr_cnt, 4'd0, icap_busy, icap_prerror_w, icap_prdone_w, icap_avail_w};
+          8'h90: s_axil_rdata <= {6'd0, icap_rd_cnt, icap_wr_cnt, 2'd0, icap_busy, icap_prerror_w, icap_prdone_w, icap_avail_w};
           8'hA8: s_axil_rdata <= {24'd0, c2h_mode, h2c_mode};
           8'hAC: s_axil_rdata <= {c2h_beats_total, h2c_beats_total};
           8'hB0: s_axil_rdata <= {FLIT_WIDTH[7:0], DMA_DATA_WIDTH[15:0], PCIE_LANES[7:0]};

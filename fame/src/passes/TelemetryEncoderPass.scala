@@ -1101,7 +1101,6 @@ final class TelemetryEncoderPass(
         s"TelemetryEncoderPass ($slotModName): manifest flitWidth (${manifest.flitWidth}) does not match actual telemetry_flit port width ($actualFlitW)"
       )
 
-      val eventGroups = manifest.events.groupBy(_.kind)
       for codec <- codecs do
         require(
           manifest.flitWidth >= codec.minFlitWidth,
@@ -1109,12 +1108,25 @@ final class TelemetryEncoderPass(
         )
         val payloadW  = manifest.flitWidth - 18
         val maxChunkW = math.max(1, payloadW - 8)
-        for (kind, evs) <- eventGroups if evs.size > payloadW do
-          val nChunks = (evs.size + maxChunkW - 1) / maxChunkW
-          require(
-            nChunks <= 256,
-            s"TelemetryEncoderPass ($slotModName, ${codec.caseName}): ${evs.size} '$kind' events require $nChunks chunks, exceeding 8-bit chunk-index capacity (256)"
-          )
+        codec.caseName match
+          case "SparseChunk" =>
+            // `SparseChunkCodec` combines ALL event kinds into one bank with fixed `chunkW = 8` (max 256 * 8 = 2048).
+            val totalEvents = manifest.events.size
+            val nChunks     = (totalEvents + 7) / 8
+            require(
+              nChunks <= 256,
+              s"TelemetryEncoderPass ($slotModName, ${codec.caseName}): $totalEvents total events require $nChunks chunks (chunkW=8), exceeding 8-bit chunk-index capacity (256)"
+            )
+          case _             =>
+            // `ZeroSkipRleCodec` splits events into two banks: `Cover` vs all non-`Cover` (`Assert`/`LtlAssert`/`Assume`).
+            val coverCount  = manifest.events.count(_.kind == "Cover")
+            val assertCount = manifest.events.size - coverCount
+            for (bankName, cnt) <- Seq("Assert" -> assertCount, "Cover" -> coverCount) if cnt > payloadW do
+              val nChunks = (cnt + maxChunkW - 1) / maxChunkW
+              require(
+                nChunks <= 256,
+                s"TelemetryEncoderPass ($slotModName, ${codec.caseName}): $cnt '$bankName' bank events require $nChunks chunks, exceeding 8-bit chunk-index capacity (256)"
+              )
         if manifest.prints.nonEmpty then
           val pLayout = FameCompressionCodec.computePrintLayout(manifest.prints, payloadW)
           if pLayout.idW > payloadW then

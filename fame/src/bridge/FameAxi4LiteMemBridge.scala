@@ -43,7 +43,7 @@ class FameAxi4LiteMemBridgeIO(p: FameAxi4LiteMemBridgeParam) extends HWBundle(p)
 class FameAxi4LiteMemBridgeProbe(p: FameAxi4LiteMemBridgeParam)
     extends DVBundle[FameAxi4LiteMemBridgeParam, FameAxi4LiteMemBridgeLayers](p)
 
-/** Standard FireSim/Syntheke Target-Side AXI4-Lite Memory Bridge (`FameTokenFlitProtocol("Axi4LiteMem")`).
+/** Standard FireSim/Syntheke Target-Side AXI4-Lite Memory Bridge (split [[FameFlitStreamProtocol]] `tx`/`rx` streams).
   *
   * Encodes AXI4-Lite 32-bit reads/writes into fixed-width 64-bit Flits with strictly registered outputs (zero
   * combinational RX->TX dependency, deadlock-free under FAME-1 host decoupling):
@@ -180,3 +180,52 @@ object FameAxi4LiteMemBridge
       state := 0.U(3)
     }
 end FameAxi4LiteMemBridge
+
+/** Syntheke-elaboratable IO for [[FameAxi4LiteMemBridgeSyntheke]] matching [[FameClockProtocol]],
+  * [[FameResetProtocol]], [[FameAxi4LiteProtocol]], and split [[FameFlitStreamProtocol]] (`tx`/`rx`) port-for-port in
+  * `syntheke.circt.Elaborator`.
+  */
+class FameAxi4LiteMemBridgeSynthekeIO(p: FameAxi4LiteMemBridgeParam) extends HWBundle(p):
+  val clock = Flipped(new FameClockBundle)
+  val reset = Flipped(new FameResetBundle)
+  val axi   = Flipped(new FameAxi4LiteMasterBundle)
+  val tx    = Aligned(new FameFlitStreamBundle(p.flitWidth))
+  val rx    = Flipped(new FameFlitStreamBundle(p.flitWidth))
+
+@generator
+object FameAxi4LiteMemBridgeSyntheke
+    extends Generator[
+      FameAxi4LiteMemBridgeParam,
+      FameAxi4LiteMemBridgeLayers,
+      FameAxi4LiteMemBridgeSynthekeIO,
+      FameAxi4LiteMemBridgeProbe
+    ]:
+  def architecture(p: FameAxi4LiteMemBridgeParam) =
+    val io  = summon[Interface[FameAxi4LiteMemBridgeSynthekeIO]]
+    val mem = FameAxi4LiteMemBridge.instantiate(p)
+    mem.io.clock       := io.clock.clock
+    mem.io.reset       := io.reset.reset
+    mem.io.axi.awValid := io.axi.awValid
+    io.axi.awReady     := mem.io.axi.awReady
+    mem.io.axi.awAddr  := io.axi.awAddr
+    mem.io.axi.wValid  := io.axi.wValid
+    io.axi.wReady      := mem.io.axi.wReady
+    mem.io.axi.wData   := io.axi.wData
+    mem.io.axi.wStrb   := io.axi.wStrb
+    io.axi.bValid      := mem.io.axi.bValid
+    mem.io.axi.bReady  := io.axi.bReady
+    io.axi.bResp       := mem.io.axi.bResp
+    mem.io.axi.arValid := io.axi.arValid
+    io.axi.arReady     := mem.io.axi.arReady
+    mem.io.axi.arAddr  := io.axi.arAddr
+    io.axi.rValid      := mem.io.axi.rValid
+    mem.io.axi.rReady  := io.axi.rReady
+    io.axi.rData       := mem.io.axi.rData
+    io.axi.rResp       := mem.io.axi.rResp
+    io.tx.valid        := mem.io.tx.valid
+    mem.io.tx.ready    := io.tx.ready
+    io.tx.flit         := mem.io.tx.flit
+    mem.io.rx.valid    := io.rx.valid
+    io.rx.ready        := mem.io.rx.ready
+    mem.io.rx.flit     := io.rx.flit
+end FameAxi4LiteMemBridgeSyntheke

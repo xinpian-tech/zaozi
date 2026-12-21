@@ -203,17 +203,30 @@ object GoldenGatePipeline:
       op.removeFromParent()
       op.destroy()
 
-    // 1. Inline all `firrtl.layerblock` regions (innermost-first) inside every `firrtl.module`
+    // 1. Erase disabled `firrtl.layerblock` regions (listed in circuit `disable_layers`) and inline all remaining
+    //    enabled `firrtl.layerblock` regions (innermost-first) inside every `firrtl.module`
+    val disabledLayers = FirrtlIrUtils
+      .readArrayElements(circuit.getInherentAttributeByName("disable_layers"))
+      .map(FirrtlIrUtils.symbolRefPath)
+      .filter(_.nonEmpty)
+
+    def isLayerDisabled(path: Vector[String]): Boolean =
+      path.nonEmpty && disabledLayers.exists(dl => path.startsWith(dl))
+
     val emptyArr = Seq.empty.arrayAttrGet
     for mod <- FirrtlIrUtils.firrtlModules(circuit) do
       val layerBlocks = FirrtlIrUtils.walkPostOrder(mod).filter(_.getName.str == "firrtl.layerblock")
       for lb <- layerBlocks do
-        val parentBlock = lb.getBlock
-        val lbBody      = lb.getFirstRegion.getFirstBlock
-        for inner <- FirrtlIrUtils.opsIn(lbBody) do
-          inner.removeFromParent()
-          parentBlock.insertOwnedOperationBefore(lb, inner)
-        erase(lb)
+        val lnAttr = lb.getInherentAttributeByName("layerName")
+        val lbPath = if !lnAttr.isNull then FirrtlIrUtils.symbolRefPath(lnAttr) else Vector.empty
+        if isLayerDisabled(lbPath) then erase(lb)
+        else
+          val parentBlock = lb.getBlock
+          val lbBody      = lb.getFirstRegion.getFirstBlock
+          for inner <- FirrtlIrUtils.opsIn(lbBody) do
+            inner.removeFromParent()
+            parentBlock.insertOwnedOperationBefore(lb, inner)
+          erase(lb)
       mod.setInherentAttributeByName("layers", emptyArr)
       if !mod.getInherentAttributeByName("knownLayers").isNull then
         mod.setInherentAttributeByName("knownLayers", emptyArr)

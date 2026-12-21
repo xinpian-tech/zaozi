@@ -277,6 +277,102 @@ class FameClockBundle extends Bundle:
 class FameResetBundle extends Bundle:
   val reset = Aligned(Reset())
 
+/** Syntheke target-side AXI4-Lite 32-bit protocol (`outward` from DUT master -> `inward` into
+  * [[FameAxi4LiteMemBridgeSyntheke]]).
+  */
+final case class FameAxi4LiteEndpoint(clock: DomainRef[FameClockDomain.type]) derives Writer
+
+object FameAxi4LiteProtocol extends Protocol:
+  type Down = FameAxi4LiteEndpoint
+  type Up   = FameAxi4LiteEndpoint
+  type Edge = FameAxi4LiteEndpoint
+
+  def negotiate(down: Down, up: Up, check: Protocol.Check): Edge =
+    check(down.clock == up.clock, s"AXI4-Lite clock domain mismatch: ${down.clock} != ${up.clock}")
+    down
+
+  override def mapDomains(down: Down, up: Up, edge: Edge)(f: DomainMap): (Down, Up, Edge) =
+    (down.copy(clock = f(down.clock)), up.copy(clock = f(up.clock)), edge.copy(clock = f(edge.clock)))
+
+  def portType(edge: Edge): ProtocolInterface.Bundle =
+    ProtocolInterface.Bundle(
+      Vector(
+        ProtocolInterface.Field("awValid", ProtocolInterface.Bool, flipped = false),
+        ProtocolInterface.Field("awReady", ProtocolInterface.Bool, flipped = true),
+        ProtocolInterface.Field("awAddr", ProtocolInterface.UInt(32), flipped = false),
+        ProtocolInterface.Field("wValid", ProtocolInterface.Bool, flipped = false),
+        ProtocolInterface.Field("wReady", ProtocolInterface.Bool, flipped = true),
+        ProtocolInterface.Field("wData", ProtocolInterface.UInt(32), flipped = false),
+        ProtocolInterface.Field("wStrb", ProtocolInterface.UInt(4), flipped = false),
+        ProtocolInterface.Field("bValid", ProtocolInterface.Bool, flipped = true),
+        ProtocolInterface.Field("bReady", ProtocolInterface.Bool, flipped = false),
+        ProtocolInterface.Field("bResp", ProtocolInterface.UInt(2), flipped = true),
+        ProtocolInterface.Field("arValid", ProtocolInterface.Bool, flipped = false),
+        ProtocolInterface.Field("arReady", ProtocolInterface.Bool, flipped = true),
+        ProtocolInterface.Field("arAddr", ProtocolInterface.UInt(32), flipped = false),
+        ProtocolInterface.Field("rValid", ProtocolInterface.Bool, flipped = true),
+        ProtocolInterface.Field("rReady", ProtocolInterface.Bool, flipped = false),
+        ProtocolInterface.Field("rData", ProtocolInterface.UInt(32), flipped = true),
+        ProtocolInterface.Field("rResp", ProtocolInterface.UInt(2), flipped = true)
+      )
+    )
+
+/** Syntheke target-side 8N1 UART serial pin protocol (`outward` from DUT UART -> `inward` into
+  * [[FameUartBridgeSyntheke]]).
+  */
+final case class FameUartSerialEndpoint(
+  clock:   DomainRef[FameClockDomain.type],
+  divisor: Int = 16)
+    derives Writer
+
+object FameUartSerialProtocol extends Protocol:
+  type Down = FameUartSerialEndpoint
+  type Up   = FameUartSerialEndpoint
+  type Edge = FameUartSerialEndpoint
+
+  def negotiate(down: Down, up: Up, check: Protocol.Check): Edge =
+    check(down.clock == up.clock, s"UART serial clock domain mismatch: ${down.clock} != ${up.clock}")
+    check(down.divisor == up.divisor, s"UART serial baud divisor mismatch: ${down.divisor} != ${up.divisor}")
+    down
+
+  override def mapDomains(down: Down, up: Up, edge: Edge)(f: DomainMap): (Down, Up, Edge) =
+    (down.copy(clock = f(down.clock)), up.copy(clock = f(up.clock)), edge.copy(clock = f(edge.clock)))
+
+  def portType(edge: Edge): ProtocolInterface.Bundle =
+    ProtocolInterface.Bundle(
+      Vector(
+        ProtocolInterface.Field("tx", ProtocolInterface.Bool, flipped = false),
+        ProtocolInterface.Field("rx", ProtocolInterface.Bool, flipped = true)
+      )
+    )
+
+/** Master-oriented AXI4-Lite 32-bit bundle matching [[FameAxi4LiteProtocol]] (`Aligned` on master `outward`, `Flipped`
+  * on bridge slave `inward` so Syntheke `Elaborator` verifies exact port direction & leaf flips).
+  */
+class FameAxi4LiteMasterBundle extends Bundle:
+  val awValid = Aligned(Bool())
+  val awReady = Flipped(Bool())
+  val awAddr  = Aligned(UInt(32))
+  val wValid  = Aligned(Bool())
+  val wReady  = Flipped(Bool())
+  val wData   = Aligned(UInt(32))
+  val wStrb   = Aligned(UInt(4))
+  val bValid  = Flipped(Bool())
+  val bReady  = Aligned(Bool())
+  val bResp   = Flipped(UInt(2))
+  val arValid = Aligned(Bool())
+  val arReady = Flipped(Bool())
+  val arAddr  = Aligned(UInt(32))
+  val rValid  = Flipped(Bool())
+  val rReady  = Aligned(Bool())
+  val rData   = Flipped(UInt(32))
+  val rResp   = Flipped(UInt(2))
+
+/** Two-pin UART serial bundle matching [[FameUartSerialProtocol]] (`tx` outward from DUT, `rx` inward to DUT). */
+class FameUartSerialBundle extends Bundle:
+  val tx = Aligned(Bool())
+  val rx = Flipped(Bool())
+
 /** Reusable Zaozi hardware bundle for a functional `Token + ReadyValid + Flit<W>` Bridge port. */
 class FameTokenFlitBundle(flitWidth: Int) extends Bundle:
   val txValid = Aligned(Bool())

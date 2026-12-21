@@ -7,6 +7,7 @@ import me.jiuyang.zaozi.fame.ir.{FirrtlIrUtils, ProbeSource, ProbeWiringHelper}
 import me.jiuyang.zaozi.fame.om.*
 import me.jiuyang.zaozi.fame.passes.*
 import me.jiuyang.zaozi.fame.snapshot.*
+import org.llvm.circt.scalalib.capi.dialect.chirrtl.given_DialectApi as chirrtlDialectApi
 import org.llvm.circt.scalalib.capi.dialect.firrtl.{
   given_AttributeApi,
   given_DialectApi as firrtlDialectApi,
@@ -35,6 +36,7 @@ object FameReviewFixesSpec extends TestSuite:
       given Arena   = arena
       given Context = summon[ContextApi].contextCreate
       try
+        chirrtlDialectApi.loadDialect
         firrtlDialectApi.loadDialect
         hwDialectApi.loadDialect
         svDialectApi.loadDialect
@@ -223,8 +225,10 @@ object FameReviewFixesSpec extends TestSuite:
             FameOm.writeToCircuit(circuit, snap.copy(dutName = "bad\u0000name"))
         finally mod.destroy()
 
-    test("R2. Cluster B/C: Fame1 prefix boundary, output Clock rejection, Telemetry multi-beat printf serialization"):
-      // #19: output Clock port & unlowered chirrtl.seqmem rejected by Fame1TransformPass preflight
+    test(
+      "R2. Cluster B/C: Fame1 prefix boundary, output Clock & chirrtl.seqmem rejection, Telemetry multi-beat printf"
+    ):
+      // #19: output Clock port rejected by Fame1TransformPass preflight
       withContext:
         val outClkSrc =
           """firrtl.circuit "OutClkTop" {
@@ -240,6 +244,52 @@ object FameReviewFixesSpec extends TestSuite:
               mod,
               GoldenGateConfig(platform = TargetPlatform.Simulation, fame1Transform = true, enableStateSnapshot = false)
             )
+        finally mod.destroy()
+
+      // #19b: unlowered chirrtl.seqmem rejected by Fame1TransformPass / StateSnapshotPass preflight
+      withContext:
+        val chirrtlSrc =
+          """firrtl.circuit "ChirrtlMemTop" {
+            |  firrtl.module @ChirrtlMemTop(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>, in %addr: !firrtl.uint<3>, out %out: !firrtl.uint<8>) {
+            |    %mem = chirrtl.seqmem Undefined : !chirrtl.cmemory<uint<8>, 8>
+            |    %data, %port = chirrtl.memoryport Read %mem {name = "r"} : (!chirrtl.cmemory<uint<8>, 8>) -> (!firrtl.uint<8>, !chirrtl.cmemoryport)
+            |    chirrtl.memoryport.access %port[%addr], %clock : !chirrtl.cmemoryport, !firrtl.uint<3>, !firrtl.clock
+            |    firrtl.matchingconnect %out, %data : !firrtl.uint<8>
+            |  }
+            |}
+            |""".stripMargin
+        val mod        = parseMod(chirrtlSrc)
+        try
+          intercept[Exception]:
+            StateSnapshotPass().runStandalone(mod.getOperation)
+          intercept[Exception]:
+            Fame1TransformPass().runStandalone(mod.getOperation)
+        finally mod.destroy()
+
+      // #19c: Fame1 prefix boundary — channel prefix `dram` must NOT swallow unrelated port `dramatic`
+      withContext:
+        val prefixSrc =
+          """firrtl.circuit "PrefixTop" attributes {fame.channel_groups_json = "[{\"name\":\"dram\",\"clockDomain\":\"clock\",\"isTelemetry\":false,\"isReadyValid\":true,\"bidirectional\":true,\"portPrefixes\":[\"dram\"]}]"} {
+            |  firrtl.module @PrefixTop(
+            |    in  %clock: !firrtl.clock,
+            |    in  %dram_rx: !firrtl.uint<8>,
+            |    in  %dramatic: !firrtl.uint<8>,
+            |    out %dram_tx: !firrtl.uint<8>
+            |  ) {
+            |    %s = firrtl.xor %dram_rx, %dramatic : (!firrtl.uint<8>, !firrtl.uint<8>) -> !firrtl.uint<8>
+            |    firrtl.matchingconnect %dram_tx, %s : !firrtl.uint<8>
+            |  }
+            |}
+            |""".stripMargin
+        val mod       = parseMod(prefixSrc)
+        try
+          Fame1TransformPass().runStandalone(mod.getOperation)
+          assert(mod.getOperation.verify)
+          val circuit = FirrtlIrUtils.findCircuit(mod.getOperation)
+          val om      = FameOm.readFromCircuit(circuit)
+          val dramCh  = om.channels.find(_.name == "dram_sink").get
+          assert(dramCh.portsJson.contains("dram_rx"))
+          assert(!dramCh.portsJson.contains("dramatic"))
         finally mod.destroy()
 
       // #8 + Multi-beat Flit Protocol: 64-bit & 128-bit printf serialize losslessly across Header + Continuation beats
@@ -356,7 +406,7 @@ object FameReviewFixesSpec extends TestSuite:
         finally mod.destroy()
 
     test(
-      "R3. Cluster D: LtlSynthesisPass hoisted-concat clock preservation, layerblock clone safety & inner_sym node preservation"
+      "R3. Cluster D: LtlSynthesisPass hoisted-concat clock, cross-layerblock cloneCache, outer-when leaf, multi-clock leaves, legacy attr rejection & inner_sym"
     ):
       // #26: firrtl.node sym @keep must survive dead-op pruning after verif.assert is lowered
       withContext:
@@ -378,56 +428,173 @@ object FameReviewFixesSpec extends TestSuite:
           assert(sb.toString().contains("sym @keep_sig"))
         finally mod.destroy()
 
-      // #25: combinational op inside when -> layerblock must NOT leak out of layerblock into DUT body
+      // #25 + P1 #50: sibling layerblocks inside outer `when` with inner `when`s must NOT share non-dominating clones,
+      // and non-pure values defined in an enclosing outer `when` dominating the layerblock must NOT be spuriously rejected
       withContext:
-        val layerWhenSrc =
-          """firrtl.circuit "LayerLeakTop" {
-            |  firrtl.layer @Verif bind {}
-            |  firrtl.module @LayerLeakTop(in %clock: !firrtl.clock, in %g: !firrtl.uint<1>, in %a: !firrtl.uint<1>, in %b: !firrtl.uint<1>) {
-            |    firrtl.when %g : !firrtl.uint<1> {
-            |      firrtl.layerblock @Verif {
-            |        %x = firrtl.and %a, %b : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<1>
-            |        %ax = "firrtl.int.ltl.clocked_atom"(%x, %clock) <{edge = 0 : i32}> : (!firrtl.uint<1>, !firrtl.clock) -> !firrtl.uint<1>
-            |        firrtl.int.verif.assert %ax {label = "a_layer"} : !firrtl.uint<1>
+        val crossLayerSrc =
+          """firrtl.circuit "CrossLayerCloneTop" {
+            |  firrtl.layer @L1 bind {}
+            |  firrtl.layer @L2 bind {}
+            |  firrtl.module @CrossLayerCloneTop(
+            |    in %clock: !firrtl.clock,
+            |    in %g0: !firrtl.uint<1>,
+            |    in %g1: !firrtl.uint<1>,
+            |    in %g2: !firrtl.uint<1>,
+            |    in %a: !firrtl.uint<1>,
+            |    in %b: !firrtl.uint<1>
+            |  ) {
+            |    firrtl.when %g0 : !firrtl.uint<1> {
+            |      %rOuter = firrtl.reg %clock : !firrtl.clock, !firrtl.uint<1>
+            |      firrtl.matchingconnect %rOuter, %a : !firrtl.uint<1>
+            |      firrtl.layerblock @L1 {
+            |        firrtl.when %g1 : !firrtl.uint<1> {
+            |          %x1 = firrtl.and %rOuter, %b : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<1>
+            |          %ax1 = "firrtl.int.ltl.clocked_atom"(%x1, %clock) <{edge = 0 : i32}> : (!firrtl.uint<1>, !firrtl.clock) -> !firrtl.uint<1>
+            |          firrtl.int.verif.assert %ax1 {label = "a_l1"} : !firrtl.uint<1>
+            |        }
+            |      }
+            |      firrtl.layerblock @L2 {
+            |        firrtl.when %g2 : !firrtl.uint<1> {
+            |          %x2 = firrtl.and %rOuter, %b : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<1>
+            |          %ax2 = "firrtl.int.ltl.clocked_atom"(%x2, %clock) <{edge = 0 : i32}> : (!firrtl.uint<1>, !firrtl.clock) -> !firrtl.uint<1>
+            |          firrtl.int.verif.assert %ax2 {label = "a_l2"} : !firrtl.uint<1>
+            |        }
             |      }
             |    }
             |  }
             |}
             |""".stripMargin
-        val mod          = parseMod(layerWhenSrc)
+        val mod           = parseMod(crossLayerSrc)
         try
           LtlSynthesisPass().runStandalone(mod.getOperation)
           assert(mod.getOperation.verify)
           val circuit = FirrtlIrUtils.findCircuit(mod.getOperation)
-          val dutMod  = findMod(circuit, "LayerLeakTop")
-          // Top-level DUT body (outside `firrtl.when` / `firrtl.layerblock`) must NOT contain leaked `firrtl.and`
+          val dutMod  = findMod(circuit, "CrossLayerCloneTop")
           val topOps  = FirrtlIrUtils.opsIn(FirrtlIrUtils.moduleBody(dutMod))
           assert(!topOps.exists(_.getName.str == "firrtl.and"))
         finally mod.destroy()
 
-    test("R4. Cluster E: FameProtocols singleton eq identity & Syntheke Elaborator end-to-end verification"):
+      // Hoisted-concat clock preservation: `ltl.concat` combining clocked_atom + clocked_delay preserves clock domain
+      withContext:
+        val concatSrc =
+          """firrtl.circuit "HoistedConcatTop" {
+            |  firrtl.module @HoistedConcatTop(in %clock: !firrtl.clock, in %a: !firrtl.uint<1>, in %b: !firrtl.uint<1>) {
+            |    %ca = "firrtl.int.ltl.clocked_atom"(%a, %clock) <{edge = 0 : i32}> : (!firrtl.uint<1>, !firrtl.clock) -> !firrtl.uint<1>
+            |    %db = "firrtl.int.ltl.clocked_delay"(%b, %clock) <{delay = 1 : i64, edge = 0 : i32, length = 0 : i64}> : (!firrtl.uint<1>, !firrtl.clock) -> !firrtl.uint<1>
+            |    %cc = "firrtl.int.ltl.concat"(%ca, %db) : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<1>
+            |    %im = "firrtl.int.ltl.implication"(%cc, %ca) : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<1>
+            |    firrtl.int.verif.assert %im {label = "a_concat"} : !firrtl.uint<1>
+            |  }
+            |}
+            |""".stripMargin
+        val mod       = parseMod(concatSrc)
+        try
+          LtlSynthesisPass().runStandalone(mod.getOperation)
+          assert(mod.getOperation.verify)
+          val circuit = FirrtlIrUtils.findCircuit(mod.getOperation)
+          val om      = FameOm.readFromCircuit(circuit)
+          assert(om.ltlMonitors.exists(m => m.label == "a_concat" && m.clockDomain == "clock"))
+        finally mod.destroy()
+
+      // Multi-clock monitor leaf filtering: clkA monitor only connects clkA leaves; clkB monitor only connects clkB leaves
+      withContext:
+        val multiClkSrc =
+          """firrtl.circuit "MultiClkMonTop" {
+            |  firrtl.module @MultiClkMonTop(in %clkA: !firrtl.clock, in %clkB: !firrtl.clock, in %a: !firrtl.uint<1>, in %b: !firrtl.uint<1>) {
+            |    %aa = "firrtl.int.ltl.clocked_atom"(%a, %clkA) <{edge = 0 : i32}> : (!firrtl.uint<1>, !firrtl.clock) -> !firrtl.uint<1>
+            |    %bb = "firrtl.int.ltl.clocked_atom"(%b, %clkB) <{edge = 0 : i32}> : (!firrtl.uint<1>, !firrtl.clock) -> !firrtl.uint<1>
+            |    firrtl.int.verif.assert %aa {label = "a_domA"} : !firrtl.uint<1>
+            |    firrtl.int.verif.assert %bb {label = "a_domB"} : !firrtl.uint<1>
+            |  }
+            |}
+            |""".stripMargin
+        val mod         = parseMod(multiClkSrc)
+        try
+          LtlSynthesisPass().runStandalone(mod.getOperation)
+          assert(mod.getOperation.verify)
+          val circuit = FirrtlIrUtils.findCircuit(mod.getOperation)
+          val om      = FameOm.readFromCircuit(circuit)
+          assert(om.ltlMonitors.map(m => (m.label, m.clockDomain)).toSet == Set(("a_domA", "clkA"), ("a_domB", "clkB")))
+          val monMods =
+            FirrtlIrUtils.firrtlModules(circuit).filter(m => FirrtlIrUtils.moduleName(m).startsWith("FameLtlMonitor_"))
+          assert(monMods.size == 2)
+          for mon <- monMods do
+            val leafPorts = FirrtlIrUtils.readPorts(mon).filter(_.name.startsWith("in_"))
+            assert(leafPorts.size == 1)
+        finally mod.destroy()
+
+      // Legacy `zaozi.ltl.implies` / `zaozi.ltl.iff` discardable attributes must be strictly rejected
+      withContext:
+        val legacySrc =
+          """firrtl.circuit "LegacyLtlAttrTop" {
+            |  firrtl.module @LegacyLtlAttrTop(in %clock: !firrtl.clock, in %a: !firrtl.uint<1>, in %b: !firrtl.uint<1>) {
+            |    %aa = "firrtl.int.ltl.clocked_atom"(%a, %clock) <{edge = 0 : i32}> : (!firrtl.uint<1>, !firrtl.clock) -> !firrtl.uint<1>
+            |    %bb = "firrtl.int.ltl.clocked_atom"(%b, %clock) <{edge = 0 : i32}> : (!firrtl.uint<1>, !firrtl.clock) -> !firrtl.uint<1>
+            |    %im = "firrtl.int.ltl.implication"(%aa, %bb) {zaozi.ltl.implies = true} : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<1>
+            |    firrtl.int.verif.assert %im {label = "a_legacy"} : !firrtl.uint<1>
+            |  }
+            |}
+            |""".stripMargin
+        val mod       = parseMod(legacySrc)
+        try
+          intercept[Exception]:
+            LtlSynthesisPass().runStandalone(mod.getOperation)
+        finally mod.destroy()
+
+    test("R4. Cluster E: FameProtocols singleton eq identity & Syntheke Elaborator for ALL 3 bridges"):
       // #9: FameTokenFlitProtocol & FameFlitStreamProtocol intern per protocolKind for `eq` binding
       assert(FameTokenFlitProtocol("Axi4LiteMem") eq FameTokenFlitProtocol("Axi4LiteMem"))
       assert(FameFlitStreamProtocol("Axi4LiteMem") eq FameFlitStreamProtocol("Axi4LiteMem"))
       assert(!(FameFlitStreamProtocol("Axi4LiteMem") eq FameFlitStreamProtocol("UartSerial")))
 
-      // #9: End-to-end `syntheke.circt.Elaborator` check against `FameTelemetrySlotSyntheke`
-      val outRoot = os.Path(sys.env.getOrElse("ZAOZI_OUTDIR", ""), os.pwd) / "FameSlotSynthTop"
+      // P0 #44: End-to-end `syntheke.circt.Elaborator` check for ALL THREE Syntheke bridges:
+      // `FameTelemetrySlotSyntheke`, `FameAxi4LiteMemBridgeSyntheke`, and `FameUartBridgeSyntheke`!
+      val outRoot = os.Path(sys.env.getOrElse("ZAOZI_OUTDIR", ""), os.pwd) / "FameAllBridgesSynthTop"
       try
-        val design = wrapper("FameSlotSynthTop") {
-          val clkDom = FameClockDomain.Properties().declare
-          val rstDom = FameResetDomain.Properties(clkDom).declare
-          val slot   = me.jiuyang.syntheke.generator(me.jiuyang.syntheke.zaozi.zaozi(FameTelemetrySlotSyntheke)) {
+        val design = wrapper("FameAllBridgesSynthTop") {
+          val clkDom    = FameClockDomain.Properties().declare
+          val rstDom    = FameResetDomain.Properties(clkDom).declare
+          val dramProto = FameFlitStreamProtocol("Axi4LiteMem")
+          val uartProto = FameFlitStreamProtocol("UartSerial")
+          val slot      = me.jiuyang.syntheke.generator(me.jiuyang.syntheke.zaozi.zaozi(FameTelemetrySlotSyntheke)) {
             val clock     = inward(FameClockProtocol).fixed(())
             val reset     = inward(FameResetProtocol).fixed(())
             val telemetry = outward(FameTelemetryProtocol).fixed(FameTelemetryEndpoint(clkDom, flitWidth = 64))
             parameters(_ => Right(FameTelemetrySlotParam("telemetry_clock", "clock", 64)))
             (clock, reset, telemetry)
           }
-          val clkB   = slot._1.boundary(clkDom)
-          val rstB   = slot._2.boundary(rstDom)
-          val telB   = slot._3.boundary(FameTelemetryEndpoint(clkDom, flitWidth = 64))
-          (clkB, rstB, telB)
+          val dram      = me.jiuyang.syntheke.generator(me.jiuyang.syntheke.zaozi.zaozi(FameAxi4LiteMemBridgeSyntheke)) {
+            val clock = inward(FameClockProtocol).fixed(())
+            val reset = inward(FameResetProtocol).fixed(())
+            val axi   = inward(FameAxi4LiteProtocol).fixed(FameAxi4LiteEndpoint(clkDom))
+            val tx    = outward(dramProto).fixed(FameFlitStreamEndpoint("Axi4LiteMem", clkDom, 64))
+            val rx    = inward(dramProto).fixed(FameFlitStreamEndpoint("Axi4LiteMem", clkDom, 64))
+            parameters(_ => Right(FameAxi4LiteMemBridgeParam(64)))
+            (clock, reset, axi, tx, rx)
+          }
+          val uart      = me.jiuyang.syntheke.generator(me.jiuyang.syntheke.zaozi.zaozi(FameUartBridgeSyntheke)) {
+            val clock  = inward(FameClockProtocol).fixed(())
+            val reset  = inward(FameResetProtocol).fixed(())
+            val serial = inward(FameUartSerialProtocol).fixed(FameUartSerialEndpoint(clkDom, divisor = 16))
+            val tx     = outward(uartProto).fixed(FameFlitStreamEndpoint("UartSerial", clkDom, 64))
+            val rx     = inward(uartProto).fixed(FameFlitStreamEndpoint("UartSerial", clkDom, 64))
+            parameters(_ => Right(FameUartBridgeParam(divisor = 16, flitWidth = 64)))
+            (clock, reset, serial, tx, rx)
+          }
+          val slotClkB  = slot._1.boundary(clkDom)
+          val slotRstB  = slot._2.boundary(rstDom)
+          val dramClkB  = dram._1.boundary(clkDom)
+          val dramRstB  = dram._2.boundary(rstDom)
+          val uartClkB  = uart._1.boundary(clkDom)
+          val uartRstB  = uart._2.boundary(rstDom)
+          val telB      = slot._3.boundary(FameTelemetryEndpoint(clkDom, flitWidth = 64))
+          val axiB      = dram._3.boundary(FameAxi4LiteEndpoint(clkDom))
+          val dTxB      = dram._4.boundary(FameFlitStreamEndpoint("Axi4LiteMem", clkDom, 64))
+          val dRxB      = dram._5.boundary(FameFlitStreamEndpoint("Axi4LiteMem", clkDom, 64))
+          val serB      = uart._3.boundary(FameUartSerialEndpoint(clkDom, divisor = 16))
+          val uTxB      = uart._4.boundary(FameFlitStreamEndpoint("UartSerial", clkDom, 64))
+          val uRxB      = uart._5.boundary(FameFlitStreamEndpoint("UartSerial", clkDom, 64))
+          (slotClkB, slotRstB, dramClkB, dramRstB, uartClkB, uartRstB, telB, axiB, dTxB, dRxB, serB, uTxB, uRxB)
         }.negotiate
         val units  = me.jiuyang.syntheke.circt.Elaborator.elaborate(Seq(design))
         assert(units.nonEmpty)
@@ -724,4 +891,450 @@ object FameReviewFixesSpec extends TestSuite:
         PcieLinkWidth.fromLanes(3)
       intercept[IllegalArgumentException]:
         PcieLinkWidth.parse("x32")
+
+    test(
+      "R8. Round-2 P0/P1 Fixes: StateSnapshot shadow resume/L=2/when-mem, CoerceReset, withMlirPass, disable_layers, FameOm, ProbeWiring, ICAP, RAMB36E2"
+    ):
+      // 1. P0 #42: StateSnapshotPass shadow-register bit-simulation (AsyncReset init, 2nd freeze without read, readLatency=2)
+      def runShadowSim(readLat: Int): Unit =
+        withContext:
+          val memSrc =
+            s"""firrtl.circuit "ShadowLat${readLat}Top" {
+               |  firrtl.module @ShadowLat${readLat}Top(
+               |    in  %clock: !firrtl.clock,
+               |    in  %ren:   !firrtl.uint<1>,
+               |    in  %raddr: !firrtl.uint<3>,
+               |    in  %wen:   !firrtl.uint<1>,
+               |    in  %waddr: !firrtl.uint<3>,
+               |    in  %wdata: !firrtl.uint<8>,
+               |    out %rdata: !firrtl.uint<8>
+               |  ) {
+               |    %c1 = firrtl.constant 1 : !firrtl.uint<1>
+               |    %mr, %mw = firrtl.mem Undefined {depth = 8 : i64, name = "sram", portNames = ["r", "w"], readLatency = $readLat : i32, writeLatency = 1 : i32} :
+               |      !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<8>>,
+               |      !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+               |    %rc = firrtl.subfield %mr[clk]  : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<8>>
+               |    %re = firrtl.subfield %mr[en]   : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<8>>
+               |    %ra = firrtl.subfield %mr[addr] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<8>>
+               |    %rd = firrtl.subfield %mr[data] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data flip: uint<8>>
+               |    firrtl.matchingconnect %rc, %clock : !firrtl.clock
+               |    firrtl.matchingconnect %re, %ren   : !firrtl.uint<1>
+               |    firrtl.matchingconnect %ra, %raddr : !firrtl.uint<3>
+               |    firrtl.matchingconnect %rdata, %rd : !firrtl.uint<8>
+               |    %wc = firrtl.subfield %mw[clk]  : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+               |    %we = firrtl.subfield %mw[en]   : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+               |    %wa = firrtl.subfield %mw[addr] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+               |    %wd = firrtl.subfield %mw[data] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+               |    %wm = firrtl.subfield %mw[mask] : !firrtl.bundle<addr: uint<3>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+               |    firrtl.matchingconnect %wc, %clock : !firrtl.clock
+               |    firrtl.matchingconnect %we, %wen   : !firrtl.uint<1>
+               |    firrtl.matchingconnect %wa, %waddr : !firrtl.uint<3>
+               |    firrtl.matchingconnect %wd, %wdata : !firrtl.uint<8>
+               |    firrtl.matchingconnect %wm, %c1    : !firrtl.uint<1>
+               |  }
+               |}
+               |""".stripMargin
+          val mod    = parseMod(memSrc)
+          try
+            val res    = GoldenGatePipeline.compileToVerilog(
+              mod,
+              GoldenGateConfig(
+                platform = TargetPlatform.Simulation,
+                fame1Transform = false,
+                enableStateSnapshot = true,
+                enableMemFreezeDrain = true,
+                enableIcapBridge = false
+              )
+            )
+            val ts     = res.rtlTs.get
+            val sim    = new BitSimEvaluator(ts)
+            val inMap  = ts.inputs.zipWithIndex.toMap
+            val outMap = ts.outputs.map(_._1).zipWithIndex.toMap
+            // Start from adversarial all-1s state to prove `fame_mem_drain_rst` cleanly resets shadow control regs!
+            var state  = Array.fill(ts.states.size)(true)
+
+            def mkIn(
+              drainRst: Boolean = false,
+              drainEn:  Boolean = false,
+              dAddr:    Int = 0,
+              ren:      Boolean = false,
+              raddr:    Int = 0,
+              rawData:  Int = 0
+            ): Array[Boolean] =
+              val v = new Array[Boolean](ts.inputs.size)
+              def set1(name: String, bit: Boolean): Unit =
+                inMap.get(name).orElse(inMap.get(s"$name[0]")).foreach(i => v(i) = bit)
+              set1("fame_mem_drain_rst", drainRst)
+              set1("fame_mem_drain_en", drainEn)
+              set1("ren", ren)
+              for b <- 0 until 3 do
+                inMap.get(s"fame_mem_drain_addr[$b]").foreach(i => v(i) = ((dAddr >> b) & 1) != 0)
+                inMap.get(s"raddr[$b]").foreach(i => v(i) = ((raddr >> b) & 1) != 0)
+              for b <- 0 until 8 do inMap.get(s"bb:sram.R0_data[$b]").foreach(i => v(i) = ((rawData >> b) & 1) != 0)
+              v
+
+            def rdOut(out: Array[Boolean]): Int =
+              var acc = 0
+              for b <- 0 until 8 do if outMap.get(s"rdata[$b]").exists(out(_)) then acc |= (1 << b)
+              acc
+
+            // Reset shadow control regs (`restoreVReg=0`, `startedReg=0`, `readPipeRegs=0`) from adversarial all-1s state!
+            state = sim.stepSingle(mkIn(drainRst = true, rawData = 0x5a), state)._1
+            // Normal mode before freeze: BRAM presents 0x5A, `rdata` passes through 0x5A
+            val (sPre, outPre) = sim.stepSingle(mkIn(rawData = 0x5a), state)
+            state = sPre
+            assert(rdOut(outPre) == 0x5a)
+
+            // Freeze #1 cycle 0: `drainEn=1` captures pre-freeze `rawData=0x5a` into `savedRdata` and sets `restoreVReg=1`
+            state = sim.stepSingle(mkIn(drainEn = true, dAddr = 2, rawData = 0x5a), state)._1
+            // Freeze #1 cycle 1: BRAM output is now clobbered to drain data 0xA5
+            state = sim.stepSingle(mkIn(drainEn = true, dAddr = 2, rawData = 0xa5), state)._1
+            // Resume #1 with NO user read (`ren=0`): BRAM still outputs stale drain 0xA5, but `rdata` MUST return saved 0x5A!
+            val (sRes1, outRes1) = sim.stepSingle(mkIn(drainEn = false, rawData = 0xa5), state)
+            state = sRes1
+            assert(rdOut(outRes1) == 0x5a)
+
+            // Freeze #2 immediately (no intervening user read): `capPreFreeze` MUST be gated by `!restoreVReg`
+            // so stale `rawData=0xa5` does NOT clobber `savedRdata=0x5a`!
+            state = sim.stepSingle(mkIn(drainEn = true, dAddr = 3, rawData = 0xa5), state)._1
+            state = sim.stepSingle(mkIn(drainEn = true, dAddr = 3, rawData = 0x3c), state)._1
+            // Resume #2 with NO user read: `rdata` MUST STILL be original pre-freeze 0x5A!
+            val (sRes2, outRes2) = sim.stepSingle(mkIn(drainEn = false, rawData = 0x3c), state)
+            state = sRes2
+            assert(rdOut(outRes2) == 0x5a)
+
+            // Now issue a fresh user read (`ren=1`): for all `readLat` pipeline latency cycles while BRAM still
+            // holds stale drain `rawData=0x3c`, `rdata` MUST hold 0x5A; once the `readLat`-cycle read completes
+            // and BRAM presents fresh `0x7e`, `restoreVReg` clears and `rdata` exposes `0x7e`!
+            val (sRd0, outRd0) = sim.stepSingle(mkIn(ren = true, raddr = 3, rawData = 0x3c), state)
+            state = sRd0
+            assert(rdOut(outRd0) == 0x5a)
+            for _ <- 1 until readLat do
+              val (sPipe, outPipe) = sim.stepSingle(mkIn(rawData = 0x3c), state)
+              state = sPipe
+              assert(rdOut(outPipe) == 0x5a)
+            val (_, outFinal)  = sim.stepSingle(mkIn(rawData = 0x7e), state)
+            assert(rdOut(outFinal) == 0x7e)
+          finally mod.destroy()
+
+      runShadowSim(readLat = 1)
+      runShadowSim(readLat = 2)
+
+      // 2. P1 #51: single-clock module with gated/derived clock on `firrtl.mem` must be rejected by StateSnapshotPass
+      withContext:
+        val gatedMemSrc =
+          """firrtl.circuit "GatedMemTop" {
+            |  firrtl.module @GatedMemTop(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>, in %a: !firrtl.uint<2>, out %y: !firrtl.uint<8>) {
+            |    %cU = firrtl.asUInt %clock : (!firrtl.clock) -> !firrtl.uint<1>
+            |    %gU = firrtl.and %cU, %en : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<1>
+            |    %gClk = firrtl.asClock %gU : (!firrtl.uint<1>) -> !firrtl.clock
+            |    %mr = firrtl.mem Undefined {depth = 4 : i64, name = "m", portNames = ["r"], readLatency = 1 : i32, writeLatency = 1 : i32} :
+            |      !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |    %rc = firrtl.subfield %mr[clk]  : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |    %re = firrtl.subfield %mr[en]   : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |    %ra = firrtl.subfield %mr[addr] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |    %rd = firrtl.subfield %mr[data] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |    firrtl.matchingconnect %rc, %gClk : !firrtl.clock
+            |    firrtl.matchingconnect %re, %en   : !firrtl.uint<1>
+            |    firrtl.matchingconnect %ra, %a    : !firrtl.uint<2>
+            |    firrtl.matchingconnect %y, %rd    : !firrtl.uint<8>
+            |  }
+            |}
+            |""".stripMargin
+        val mod         = parseMod(gatedMemSrc)
+        try
+          intercept[Exception]:
+            StateSnapshotPass().runStandalone(mod.getOperation)
+        finally mod.destroy()
+
+      // 3. P1 #53: CoerceAsyncToSyncResetPass: ui1 constant, unused composite output reset rejected, wrapper input read-back bridged
+      withContext:
+        val coerceWrapSrc =
+          """firrtl.circuit "CoerceWrapTop" {
+            |  firrtl.module @CoerceDut(in %clock: !firrtl.clock, in %rst: !firrtl.asyncreset, out %y: !firrtl.uint<1>) {
+            |    %c0 = firrtl.specialconstant 0 : !firrtl.asyncreset
+            |    %u0 = firrtl.asUInt %c0 : (!firrtl.asyncreset) -> !firrtl.uint<1>
+            |    %r = firrtl.regreset %clock, %rst, %u0 {resetType = 1 : i32} : !firrtl.clock, !firrtl.asyncreset, !firrtl.uint<1>, !firrtl.uint<1>
+            |    firrtl.matchingconnect %r, %u0 : !firrtl.uint<1>
+            |    firrtl.matchingconnect %y, %r : !firrtl.uint<1>
+            |  }
+            |  firrtl.module @CoerceWrapTop(in %clock: !firrtl.clock, in %rst: !firrtl.asyncreset, out %y: !firrtl.uint<1>, out %rstOut: !firrtl.asyncreset) {
+            |    %d_clk, %d_rst, %d_y = firrtl.instance dut @CoerceDut(in clock: !firrtl.clock, in rst: !firrtl.asyncreset, out y: !firrtl.uint<1>)
+            |    firrtl.matchingconnect %d_clk, %clock : !firrtl.clock
+            |    firrtl.matchingconnect %d_rst, %rst : !firrtl.asyncreset
+            |    firrtl.matchingconnect %rstOut, %d_rst : !firrtl.asyncreset
+            |    firrtl.matchingconnect %y, %d_y : !firrtl.uint<1>
+            |  }
+            |}
+            |""".stripMargin
+        val mod           = parseMod(coerceWrapSrc)
+        try
+          CoerceAsyncToSyncResetPass(dutModuleName = Some("CoerceDut")).runStandalone(mod.getOperation)
+          assert(mod.getOperation.verify)
+          val sb = new StringBuilder
+          mod.getOperation.print(sb ++= _)
+          assert(sb.toString().contains("firrtl.constant 0 : !firrtl.uint<1>"))
+        finally mod.destroy()
+
+      withContext:
+        val unusedCompSrc =
+          """firrtl.circuit "UnusedCompWrap" {
+            |  firrtl.module @CompDut(in %clock: !firrtl.clock, out %rOut: !firrtl.bundle<r: asyncreset>) {
+            |    %c0 = firrtl.specialconstant 0 : !firrtl.asyncreset
+            |    %sf = firrtl.subfield %rOut[r] : !firrtl.bundle<r: asyncreset>
+            |    firrtl.matchingconnect %sf, %c0 : !firrtl.asyncreset
+            |  }
+            |  firrtl.module @UnusedCompWrap(in %clock: !firrtl.clock) {
+            |    %d_clk, %d_rOut = firrtl.instance dut @CompDut(in clock: !firrtl.clock, out rOut: !firrtl.bundle<r: asyncreset>)
+            |    firrtl.matchingconnect %d_clk, %clock : !firrtl.clock
+            |  }
+            |}
+            |""".stripMargin
+        val mod           = parseMod(unusedCompSrc)
+        try
+          intercept[Exception]:
+            CoerceAsyncToSyncResetPass(dutModuleName = Some("CompDut")).runStandalone(mod.getOperation)
+        finally mod.destroy()
+
+      // 4. P0 #48: ExternalPassBase.withMlirPass transfers ownership safely without premature destroy (no UAF)
+      withContext:
+        val tinyMod =
+          parseMod("""firrtl.circuit "PassOwnTop" { firrtl.module @PassOwnTop(in %clock: !firrtl.clock) {} }""")
+        val pm      = summon[PassManagerApi].passManagerCreateOnOperation("builtin.module")
+        try
+          CoerceAsyncToSyncResetPass().withMlirPass(_.addTo(pm, "builtin.module"))
+          assert(pm.runOnOp(tinyMod.getOperation).succeeded)
+        finally
+          pm.destroy()
+          tinyMod.destroy()
+
+      // 5. P0 #43: SignalExtractPass does not crash when Top contains a `firrtl.instance_choice`
+      withContext:
+        val icTopSrc =
+          """firrtl.circuit "IcSigTop" {
+            |  firrtl.option @Opt { firrtl.option_case @A }
+            |  firrtl.module @AltA(in %clock: !firrtl.clock) {}
+            |  firrtl.module @IcSigTop(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>) {
+            |    %ic_clk = firrtl.instance_choice u @AltA alternatives @Opt { @A -> @AltA } (in clock: !firrtl.clock)
+            |    firrtl.matchingconnect %ic_clk, %clock : !firrtl.clock
+            |    "firrtl.printf"(%clock, %en) {formatString = "hi\n", name = "p0"} : (!firrtl.clock, !firrtl.uint<1>) -> ()
+            |  }
+            |}
+            |""".stripMargin
+        val mod      = parseMod(icTopSrc)
+        try
+          SignalExtractPass().runStandalone(mod.getOperation)
+          assert(mod.getOperation.verify)
+        finally mod.destroy()
+
+      // 6. P1 #49: GoldenGatePipeline.lowerProbesForFpga erases `disable_layers` blocks instead of inlining them
+      withContext:
+        val disLayerSrc =
+          """firrtl.circuit "DisLayerTop" attributes {disable_layers = [@Off]} {
+            |  firrtl.layer @Off bind {}
+            |  firrtl.module @DisLayerTop(in %clock: !firrtl.clock, in %a: !firrtl.uint<1>) {
+            |    firrtl.layerblock @Off {
+            |      %deadNode = firrtl.node %a {name = "should_be_erased"} : !firrtl.uint<1>
+            |    }
+            |  }
+            |}
+            |""".stripMargin
+        val mod         = parseMod(disLayerSrc)
+        try
+          val circuit = FirrtlIrUtils.findCircuit(mod.getOperation)
+          GoldenGatePipeline.lowerProbesForFpga(circuit)
+          assert(mod.getOperation.verify)
+          val sb      = new StringBuilder
+          mod.getOperation.print(sb ++= _)
+          assert(!sb.toString().contains("should_be_erased"))
+        finally mod.destroy()
+
+      // 7. P1 #54: FameOm atomic NUL validation in nested record fields & readFromCircuit prefers native @FameMetadata
+      withContext:
+        val omMod = parseMod("""firrtl.circuit "OmAtomTop" { firrtl.module @OmAtomTop(in %clock: !firrtl.clock) {} }""")
+        try
+          val circuit   = FirrtlIrUtils.findCircuit(omMod.getOperation)
+          val good      = FameOmSnapshot(
+            topName = "OmAtomTop",
+            dutName = "GoodDut",
+            clockDomains = Vector(FameClockDomainRecord("clock", 1, 1, 1))
+          )
+          FameOm.writeToCircuit(circuit, good)
+          // Inject stale JSON attribute and verify readFromCircuit prefers native firrtl.class @FameMetadata
+          circuit.setDiscardableAttributeByName(
+            FameOm.AttrOmJson,
+            """{"topName":"Stale","dutName":"Stale"}""".stringAttrGet
+          )
+          assert(FameOm.readFromCircuit(circuit).dutName == "GoodDut")
+          // Nested NUL byte must throw BEFORE mutating or deleting existing classes
+          val badNested =
+            good.copy(events = Vector(FameEventRecord(0, "Assert", "M", "p", "bad\u0000lbl", "", "clock")))
+          intercept[IllegalArgumentException]:
+            FameOm.writeToCircuit(circuit, badNested)
+          assert(FameOm.readFromCircuit(circuit).dutName == "GoodDut")
+        finally omMod.destroy()
+
+      // 8. P1 #55: ProbeWiringHelper rejects mismatched localClockPort across instance_choice before mutating IR
+      withContext:
+        val icClkSrc =
+          """firrtl.circuit "IcProbeClkTop" {
+            |  firrtl.option @Choice { firrtl.option_case @B }
+            |  firrtl.module @ModA(in %clk0: !firrtl.clock, in %clk1: !firrtl.clock, in %x: !firrtl.uint<1>) {
+            |    %nA = firrtl.node %x : !firrtl.uint<1>
+            |  }
+            |  firrtl.module @ModB(in %clk0: !firrtl.clock, in %clk1: !firrtl.clock, in %x: !firrtl.uint<1>) {
+            |    %nB = firrtl.node %x : !firrtl.uint<1>
+            |  }
+            |  firrtl.module @IcProbeClkTop(in %clk0: !firrtl.clock, in %clk1: !firrtl.clock, in %x: !firrtl.uint<1>) {
+            |    %u_c0, %u_c1, %u_x = firrtl.instance_choice u @ModA alternatives @Choice { @B -> @ModB } (in clk0: !firrtl.clock, in clk1: !firrtl.clock, in x: !firrtl.uint<1>)
+            |    firrtl.matchingconnect %u_c0, %clk0 : !firrtl.clock
+            |    firrtl.matchingconnect %u_c1, %clk1 : !firrtl.clock
+            |    firrtl.matchingconnect %u_x, %x : !firrtl.uint<1>
+            |  }
+            |}
+            |""".stripMargin
+        val mod      = parseMod(icClkSrc)
+        try
+          val circuit = FirrtlIrUtils.findCircuit(mod.getOperation)
+          val modA    = findMod(circuit, "ModA")
+          val modB    = findMod(circuit, "ModB")
+          val nA      = FirrtlIrUtils.walkPreOrder(modA).find(_.getName.str == "firrtl.node").get
+          val nB      = FirrtlIrUtils.walkPreOrder(modB).find(_.getName.str == "firrtl.node").get
+          intercept[IllegalStateException]:
+            ProbeWiringHelper.exposeAndResolveInTop(
+              circuit,
+              Vector(
+                ProbeSource("ModA", nA.getResult(0), nA.getBlock, Vector.empty, "clk0", "sig", "A"),
+                ProbeSource("ModB", nB.getResult(0), nB.getBlock, Vector.empty, "clk1", "sig", "B")
+              ),
+              "fame_p_"
+            )
+          // Verify zero mutation occurred on ModA / ModB when preflight rejected
+          assert(FirrtlIrUtils.readPorts(modA).size == 3)
+          assert(FirrtlIrUtils.readPorts(modB).size == 3)
+        finally mod.destroy()
+
+      // 9. P0 #45 + P1 #57: IcapFrameDecoder separated (writeCmdWords, desyncWords), RAMB36E2 INIT_*/DINBDIN, ReplayBundleEmitter
+      val singlePlan           = SnapshotPlan(
+        farFrames = Vector(SlrFrameAddr(0, 0x100L)),
+        bitBindings = Vector.empty,
+        coverage = CoverageReport(0, 0, Vector.empty)
+      )
+      val (wrCmds, desyncCmds) = IcapFrameDecoder.buildCaptureCommandWords(singlePlan)
+      assert(!wrCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.CmdDesync)))
+      assert(desyncCmds.contains(IcapFrameDecoder.selectMapBitSwap(IcapFrameDecoder.CmdDesync)))
+
+      assert(ZoomieXilinxPrims.verilog.contains("parameter [255:0] INIT_00"))
+      assert(ZoomieXilinxPrims.verilog.contains("parameter [255:0] INIT_7F"))
+      assert(ZoomieXilinxPrims.verilog.contains("parameter [255:0] INITP_0F"))
+      assert(ZoomieXilinxPrims.verilog.contains("DINBDIN[7:0]"))
+      assert(ZoomieXilinxPrims.verilog.contains("WEBWE[7]"))
+
+      val tmpDir = os.temp.dir()
+      try
+        val omSnap = FameOmSnapshot(topName = "RepTop", dutName = "RepDut")
+        ReplayBundleEmitter.emit(
+          outputDir = tmpDir,
+          om = omSnap,
+          plan = singlePlan,
+          snapshot = DecodedSnapshot(10L, Vector.empty, Vector.empty),
+          stimulus = Vector(BoundaryStimulusRecord(12L, "in", "din", 8, "ab")),
+          windowCycles = 8L
+        )
+        val tbTxt  = os.read(tmpDir / "replay_tb.sv")
+        assert(tbTxt.contains(".clock(clock)"))
+        assert(tbTxt.contains(".reset(reset)"))
+        assert(tbTxt.contains("stim_din = 8'hab;"))
+      finally os.remove.all(tmpDir)
+
+      // 10. P1 #52: TelemetryEncoderPass preflight rejects SparseChunkCodec when combined Assert+Cover > 2048 BEFORE IR mutation
+      withContext:
+        val sbEvents = new StringBuilder
+        sbEvents ++= """firrtl.circuit "TooManySparseTop" {
+                       |  firrtl.module @TooManySparseTop(in %clock: !firrtl.clock, in %reset: !firrtl.uint<1>, in %a: !firrtl.uint<1>) {
+                       |""".stripMargin
+        for i <- 0 until 1025 do
+          sbEvents ++= s"""    firrtl.assert %clock, %a, %a, "a$i" : !firrtl.clock, !firrtl.uint<1>, !firrtl.uint<1>
+                          |    firrtl.cover %clock, %a, %a, "c$i" : !firrtl.clock, !firrtl.uint<1>, !firrtl.uint<1>
+                          |""".stripMargin
+        sbEvents ++= "  }\n}\n"
+        val mod      = parseMod(sbEvents.toString())
+        try
+          SignalExtractPass().runStandalone(mod.getOperation)
+          val circuit     = FirrtlIrUtils.findCircuit(mod.getOperation)
+          val topMod      = findMod(circuit, "TooManySparseTop")
+          val portsBefore = FirrtlIrUtils.readPorts(topMod).size
+          val sparseErr   = intercept[Exception]:
+            TelemetryEncoderPass(defaultCodec = Some(SparseChunkCodec)).runStandalone(mod.getOperation)
+          assert(sparseErr.getMessage.contains("2048") || sparseErr.getMessage.contains("SparseChunk"))
+          assert(FirrtlIrUtils.readPorts(topMod).size == portsBefore)
+        finally mod.destroy()
+
+      // 11. P0 #42 + P1 #51: StateSnapshotPass hoists `when`-nested `firrtl.mem` & rejects `layerblock`-nested `firrtl.mem`
+      withContext:
+        val whenMemSrc =
+          """firrtl.circuit "WhenMemTop" {
+            |  firrtl.module @WhenMemTop(in %clock: !firrtl.clock, in %cond: !firrtl.uint<1>, in %addr: !firrtl.uint<2>, in %wdata: !firrtl.uint<8>, out %rdata: !firrtl.uint<8>) {
+            |    %z8 = firrtl.constant 0 : !firrtl.uint<8>
+            |    firrtl.matchingconnect %rdata, %z8 : !firrtl.uint<8>
+            |    firrtl.when %cond : !firrtl.uint<1> {
+            |      %r, %w = firrtl.mem Undefined {depth = 4 : i64, name = "m", portNames = ["r", "w"], readLatency = 1 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>, !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+            |      %r_clk = firrtl.subfield %r[clk] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |      %r_en = firrtl.subfield %r[en] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |      %r_addr = firrtl.subfield %r[addr] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |      %r_data = firrtl.subfield %r[data] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |      firrtl.matchingconnect %r_clk, %clock : !firrtl.clock
+            |      firrtl.matchingconnect %r_en, %cond : !firrtl.uint<1>
+            |      firrtl.matchingconnect %r_addr, %addr : !firrtl.uint<2>
+            |      firrtl.matchingconnect %rdata, %r_data : !firrtl.uint<8>
+            |      %w_clk = firrtl.subfield %w[clk] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+            |      %w_en = firrtl.subfield %w[en] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+            |      %w_addr = firrtl.subfield %w[addr] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+            |      %w_data = firrtl.subfield %w[data] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+            |      %w_mask = firrtl.subfield %w[mask] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data: uint<8>, mask: uint<1>>
+            |      firrtl.matchingconnect %w_clk, %clock : !firrtl.clock
+            |      firrtl.matchingconnect %w_en, %cond : !firrtl.uint<1>
+            |      firrtl.matchingconnect %w_addr, %addr : !firrtl.uint<2>
+            |      firrtl.matchingconnect %w_data, %wdata : !firrtl.uint<8>
+            |      firrtl.matchingconnect %w_mask, %cond : !firrtl.uint<1>
+            |    }
+            |  }
+            |}
+            |""".stripMargin
+        val mod        = parseMod(whenMemSrc)
+        try
+          StateSnapshotPass().runStandalone(mod.getOperation)
+          assert(mod.getOperation.verify)
+          val circuit = FirrtlIrUtils.findCircuit(mod.getOperation)
+          val topMod  = findMod(circuit, "WhenMemTop")
+          val body    = topMod.getRegion(0).getFirstBlock
+          // Verify `firrtl.mem` was hoisted to module body (unconditional drain/write protection)
+          assert(FirrtlIrUtils.opsIn(body).exists(_.getName.str == "firrtl.mem"))
+          assert(FirrtlIrUtils.readPorts(topMod).exists(_.name == StateSnapshotPass.PortMemDrainRst))
+        finally mod.destroy()
+
+      withContext:
+        val layerMemSrc =
+          """firrtl.circuit "LayerMemTop" {
+            |  firrtl.layer @Dbg bind {}
+            |  firrtl.module @LayerMemTop(in %clock: !firrtl.clock, in %addr: !firrtl.uint<2>) {
+            |    firrtl.layerblock @Dbg {
+            |      %r = firrtl.mem Undefined {depth = 4 : i64, name = "m", portNames = ["r"], readLatency = 1 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |      %r_clk = firrtl.subfield %r[clk] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |      %r_en = firrtl.subfield %r[en] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |      %r_addr = firrtl.subfield %r[addr] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+            |      %one = firrtl.constant 1 : !firrtl.uint<1>
+            |      firrtl.matchingconnect %r_clk, %clock : !firrtl.clock
+            |      firrtl.matchingconnect %r_en, %one : !firrtl.uint<1>
+            |      firrtl.matchingconnect %r_addr, %addr : !firrtl.uint<2>
+            |    }
+            |  }
+            |}
+            |""".stripMargin
+        val mod         = parseMod(layerMemSrc)
+        try
+          val layerErr = intercept[Exception]:
+            StateSnapshotPass().runStandalone(mod.getOperation)
+          assert(layerErr.getMessage.contains("layerblock"))
+        finally mod.destroy()
 end FameReviewFixesSpec

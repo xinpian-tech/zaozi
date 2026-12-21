@@ -2201,14 +2201,28 @@ final class LtlSynthesisPass(
       cur = cur.getParentOperation
     outer
 
-  /** Clones a pure combinational DAG of `v` out of enclosing `firrtl.when` into `targetBlk` right before `outerWhen`,
-    * strictly respecting `firrtl.layerblock` boundaries (never hoisting layer-scoped ops out into the DUT body).
+  private def isInsideOp(
+    candidateOp: Operation,
+    ancestorOp:  Operation
+  )(
+    using Arena
+  ): Boolean =
+    val ancPtr = MlirOperation.ptr(ancestorOp.segment).address
+    var cur    = candidateOp
+    while !cur.isNull do
+      if MlirOperation.ptr(cur.segment).address == ancPtr then return true
+      cur = cur.getParentOperation
+    false
+
+  /** Clones a pure combinational DAG of `v` out of `outerWhen` into `targetBlk` right before `outerWhen`, strictly
+    * respecting `firrtl.layerblock` boundaries and keying `cloneCache` by `(valPtr, targetBlkPtr)` so sibling
+    * `layerblock`s never reuse clones from non-dominating blocks.
     */
   private def clonePureValueOutOfWhen(
     v:          Value,
     outerWhen:  Operation,
     targetBlk:  Block,
-    cloneCache: mutable.HashMap[Long, Value],
+    cloneCache: mutable.HashMap[(Long, Long), Value],
     ctx:        String
   )(
     using Arena,
@@ -2217,11 +2231,12 @@ final class LtlSynthesisPass(
     if !v.isOpResult then v
     else
       val owner = v.opResultGetOwner
-      if outermostEnclosingWhenInScope(owner).isEmpty then v
+      if !isInsideOp(owner, outerWhen) then v
       else
-        val ptr = MlirValue.ptr(v.segment).address
+        val ptr    = MlirValue.ptr(v.segment).address
+        val blkPtr = org.llvm.mlir.MlirBlock.ptr(targetBlk.segment).address
         cloneCache.getOrElseUpdate(
-          ptr, {
+          (ptr, blkPtr), {
             val opName = owner.getName.str
             if opName == "firrtl.node" && owner.getNumOperands >= 1 then
               clonePureValueOutOfWhen(owner.getOperand(0), outerWhen, targetBlk, cloneCache, ctx)
@@ -2257,27 +2272,31 @@ final class LtlSynthesisPass(
           }
         )
 
-  /** Read-only check verifying `v` can be safely lifted out of any enclosing `when` (within the same `layerblock`
-    * scope) BEFORE mutating the IR.
+  /** Read-only check verifying `v` can be safely lifted out of `outerWhenOpt` (within the same `layerblock` scope)
+    * BEFORE mutating the IR; values defined outside `outerWhenOpt` already dominate the probe site and are allowed.
     */
   private def validateWhenLeaf(
-    v:       Value,
-    ctx:     String,
-    visited: mutable.HashSet[Long]
+    v:            Value,
+    outerWhenOpt: Option[Operation],
+    ctx:          String,
+    visited:      mutable.HashSet[Long]
   )(
     using Arena
   ): Unit =
-    if !v.isNull && v.isOpResult then
-      val ptr = MlirValue.ptr(v.segment).address
-      if visited.add(ptr) then
-        val owner = v.opResultGetOwner
-        if outermostEnclosingWhenInScope(owner).isDefined then
-          val opName = owner.getName.str
-          if !PureCombOps.contains(opName) then
-            throw new IllegalStateException(
-              s"LtlSynthesisPass ($ctx): LTL leaf depends on non-combinational when-local op '$opName' which cannot be safely sampled across cycles"
-            )
-          for i <- 0 until owner.getNumOperands.toInt do validateWhenLeaf(owner.getOperand(i.toLong), ctx, visited)
+    outerWhenOpt.foreach { outerWhen =>
+      if !v.isNull && v.isOpResult then
+        val ptr = MlirValue.ptr(v.segment).address
+        if visited.add(ptr) then
+          val owner = v.opResultGetOwner
+          if isInsideOp(owner, outerWhen) then
+            val opName = owner.getName.str
+            if !PureCombOps.contains(opName) then
+              throw new IllegalStateException(
+                s"LtlSynthesisPass ($ctx): LTL leaf depends on non-combinational when-local op '$opName' which cannot be safely sampled across cycles"
+              )
+            for i <- 0 until owner.getNumOperands.toInt do
+              validateWhenLeaf(owner.getOperand(i.toLong), outerWhenOpt, ctx, visited)
+    }
 
   override def runOnOperation(
     circuit: Operation
@@ -2332,6 +2351,26 @@ final class LtlSynthesisPass(
 
     // Reject mixed-ownership modules instantiated BOTH inside `initDut` and outside `initDut` when they contain
     // verification ops that would be erased from the shared definition (#7670535301).
+    def resolveImmediateSingleClock(
+      modOp: Operation,
+      expr:  LtlExpr,
+      ctx:   String
+    ): (String, FirrtlEventControl) =
+      val isPureImmediate = expr match
+        case _: LeafRef | _: ConstBit => true
+        case _                        => false
+      if !isPureImmediate then
+        throw new IllegalStateException(
+          s"LtlSynthesisPass ($ctx): unclocked concurrent verification op has no clocking event (IEEE 1800 §16.16)"
+        )
+      val inClks          = FirrtlIrUtils.readPorts(modOp).filter(p => p.direction == FirrtlDirection.In && p.tpe.isClock)
+      if inClks.size != 1 then
+        throw new IllegalStateException(
+          s"LtlSynthesisPass ($ctx): unclocked immediate verification op requires exactly 1 input clock port in '${FirrtlIrUtils
+              .moduleName(modOp)}' (found ${inClks.size})"
+        )
+      (inClks.head.name, FirrtlEventControl.AtPosEdge)
+
     for modOp <- preDutMods do
       val mName = FirrtlIrUtils.moduleName(modOp)
       if outsideDutMods.contains(mName) then
@@ -2347,14 +2386,15 @@ final class LtlSynthesisPass(
           )
 
     def previewAndValidate(
-      modOp:  Operation,
-      v:      Value,
-      ctx:    String,
-      clocks: mutable.LinkedHashSet[(String, FirrtlEventControl)]
+      modOp:        Operation,
+      v:            Value,
+      outerWhenOpt: Option[Operation],
+      ctx:          String,
+      clocks:       mutable.LinkedHashSet[(String, FirrtlEventControl)]
     ): LtlExpr =
       val pv = peelNode(v)
       if !pv.isOpResult then
-        validateWhenLeaf(pv, ctx, mutable.HashSet.empty)
+        validateWhenLeaf(pv, outerWhenOpt, ctx, mutable.HashSet.empty)
         LeafRef(0)
       else
         val op = pv.opResultGetOwner
@@ -2379,27 +2419,27 @@ final class LtlSynthesisPass(
                 )
               )
             clocks += ((clk, edge))
-            ClockedAtom(previewAndValidate(modOp, op.getOperand(0), ctx, clocks), edge)
+            ClockedAtom(previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks), edge)
           case "firrtl.int.ltl.and"                            =>
             LtlAnd(
               Vector.tabulate(op.getNumOperands.toInt)(i =>
-                previewAndValidate(modOp, op.getOperand(i.toLong), ctx, clocks)
+                previewAndValidate(modOp, op.getOperand(i.toLong), outerWhenOpt, ctx, clocks)
               )
             )
           case "firrtl.int.ltl.intersect"                      =>
             LtlIntersect(
               Vector.tabulate(op.getNumOperands.toInt)(i =>
-                previewAndValidate(modOp, op.getOperand(i.toLong), ctx, clocks)
+                previewAndValidate(modOp, op.getOperand(i.toLong), outerWhenOpt, ctx, clocks)
               )
             )
           case "firrtl.int.ltl.or"                             =>
             LtlOr(
               Vector.tabulate(op.getNumOperands.toInt)(i =>
-                previewAndValidate(modOp, op.getOperand(i.toLong), ctx, clocks)
+                previewAndValidate(modOp, op.getOperand(i.toLong), outerWhenOpt, ctx, clocks)
               )
             )
           case "firrtl.int.ltl.not"                            =>
-            LtlNot(previewAndValidate(modOp, op.getOperand(0), ctx, clocks))
+            LtlNot(previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks))
           case "firrtl.int.ltl.clocked_delay"                  =>
             val edge = readEdgeStrict(op, ctx)
             val clk  = FirrtlIrUtils
@@ -2413,11 +2453,11 @@ final class LtlSynthesisPass(
             val d    = readCheckedBound(op, "delay", ctx).getOrElse(0)
             val len  = readCheckedBound(op, "length", ctx)
             len.foreach(l => addChecked(d.toLong, l.toLong, ctx))
-            ClockedDelay(previewAndValidate(modOp, op.getOperand(0), ctx, clocks), d, len, edge)
+            ClockedDelay(previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks), d, len, edge)
           case "firrtl.int.ltl.concat"                         =>
             LtlConcat(
               Vector.tabulate(op.getNumOperands.toInt)(i =>
-                previewAndValidate(modOp, op.getOperand(i.toLong), ctx, clocks)
+                previewAndValidate(modOp, op.getOperand(i.toLong), outerWhenOpt, ctx, clocks)
               )
             )
           case "firrtl.int.ltl.clocked_repeat"                 =>
@@ -2433,7 +2473,7 @@ final class LtlSynthesisPass(
             val b    = readCheckedBound(op, "base", ctx).getOrElse(1)
             val m    = readCheckedBound(op, "more", ctx)
             m.foreach(mv => addChecked(b.toLong, mv.toLong, ctx))
-            ClockedRepeat(previewAndValidate(modOp, op.getOperand(0), ctx, clocks), b, m, edge)
+            ClockedRepeat(previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks), b, m, edge)
           case "firrtl.int.ltl.clocked_goto_repeat"            =>
             val edge  = readEdgeStrict(op, ctx)
             val clk   = FirrtlIrUtils
@@ -2447,7 +2487,7 @@ final class LtlSynthesisPass(
             val b     = readCheckedBound(op, "base", ctx).getOrElse(1)
             val m     = readCheckedBound(op, "more", ctx)
             m.foreach(mv => addChecked(b.toLong, mv.toLong, ctx))
-            val inner = previewAndValidate(modOp, op.getOperand(0), ctx, clocks)
+            val inner = previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks)
             if b < 1 || !isBooleanOccurrenceOperand(inner) then
               throw new IllegalStateException(
                 s"LtlSynthesisPass ($ctx): goto repetition requires base >= 1 and a Boolean operand (IEEE 1800-2017 §16.9.2), got: $inner"
@@ -2466,7 +2506,7 @@ final class LtlSynthesisPass(
             val b     = readCheckedBound(op, "base", ctx).getOrElse(1)
             val m     = readCheckedBound(op, "more", ctx)
             m.foreach(mv => addChecked(b.toLong, mv.toLong, ctx))
-            val inner = previewAndValidate(modOp, op.getOperand(0), ctx, clocks)
+            val inner = previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks)
             if b < 1 || !isBooleanOccurrenceOperand(inner) then
               throw new IllegalStateException(
                 s"LtlSynthesisPass ($ctx): non-consecutive repetition requires base >= 1 and a Boolean operand (IEEE 1800-2017 §16.9.2), got: $inner"
@@ -2474,18 +2514,18 @@ final class LtlSynthesisPass(
             ClockedNonConsecRepeat(inner, b, m, edge)
           case "firrtl.int.ltl.implication"                    =>
             LtlImplication(
-              previewAndValidate(modOp, op.getOperand(0), ctx, clocks),
-              previewAndValidate(modOp, op.getOperand(1), ctx, clocks)
+              previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks),
+              previewAndValidate(modOp, op.getOperand(1), outerWhenOpt, ctx, clocks)
             )
           case "firrtl.int.ltl.implies"                        =>
             LtlImplies(
-              previewAndValidate(modOp, op.getOperand(0), ctx, clocks),
-              previewAndValidate(modOp, op.getOperand(1), ctx, clocks)
+              previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks),
+              previewAndValidate(modOp, op.getOperand(1), outerWhenOpt, ctx, clocks)
             )
           case "firrtl.int.ltl.iff"                            =>
             LtlIff(
-              previewAndValidate(modOp, op.getOperand(0), ctx, clocks),
-              previewAndValidate(modOp, op.getOperand(1), ctx, clocks)
+              previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks),
+              previewAndValidate(modOp, op.getOperand(1), outerWhenOpt, ctx, clocks)
             )
           case "firrtl.int.ltl.clocked_until"                  =>
             val edge = readEdgeStrict(op, ctx)
@@ -2498,8 +2538,8 @@ final class LtlSynthesisPass(
               )
             clocks += ((clk, edge))
             ClockedUntil(
-              previewAndValidate(modOp, op.getOperand(0), ctx, clocks),
-              previewAndValidate(modOp, op.getOperand(2), ctx, clocks),
+              previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks),
+              previewAndValidate(modOp, op.getOperand(2), outerWhenOpt, ctx, clocks),
               edge
             )
           case "firrtl.int.ltl.clocked_eventually"             =>
@@ -2512,11 +2552,11 @@ final class LtlSynthesisPass(
                 )
               )
             clocks += ((clk, edge))
-            ClockedEventually(previewAndValidate(modOp, op.getOperand(0), ctx, clocks), edge)
+            ClockedEventually(previewAndValidate(modOp, op.getOperand(0), outerWhenOpt, ctx, clocks), edge)
           case n if n.startsWith("firrtl.int.ltl.")            =>
             throw new IllegalStateException(s"LtlSynthesisPass ($ctx): unsupported LTL operation '$n'")
           case _                                               =>
-            validateWhenLeaf(pv, ctx, mutable.HashSet.empty)
+            validateWhenLeaf(pv, outerWhenOpt, ctx, mutable.HashSet.empty)
             LeafRef(0)
 
     for modOp <- preDutMods do
@@ -2541,18 +2581,18 @@ final class LtlSynthesisPass(
             FirrtlIrUtils.readIntegerAttr(ev.opResultGetOwner.getInherentAttributeByName("value")).contains(0L)
           }
           if !isLitOff then
-            if op.getNumOperands >= 2 then validateWhenLeaf(peelNode(op.getOperand(1)), ctx, mutable.HashSet.empty)
+            val opOuterWhen      = outermostEnclosingWhenInScope(op)
+            if op.getNumOperands >= 2 then
+              validateWhenLeaf(peelNode(op.getOperand(1)), opOuterWhen, ctx, mutable.HashSet.empty)
             val clocks           = mutable.LinkedHashSet.empty[(String, FirrtlEventControl)]
-            val expr             = normalizeExpr(previewAndValidate(modOp, op.getOperand(0), ctx, clocks))
+            val expr             = normalizeExpr(previewAndValidate(modOp, op.getOperand(0), opOuterWhen, ctx, clocks))
             if clocks.size > 1 then
               throw new IllegalStateException(
                 s"LtlSynthesisPass ($ctx): multi-clock or mixed-edge property is unsupported (${clocks.mkString(", ")})"
               )
-            if clocks.isEmpty then
-              throw new IllegalStateException(
-                s"LtlSynthesisPass ($ctx): unclocked concurrent verification op has no clocking event (IEEE 1800 §16.16)"
-              )
-            val localClk         = clocks.head._1
+            val localClk         =
+              if clocks.nonEmpty then clocks.head._1
+              else resolveImmediateSingleClock(modOp, expr, ctx)._1
             // Verify concrete clock traceability for every DUT instance of this module
             for (instPathSteps, instMod, clkResolver) <- preConcreteInsts if instMod == mName do
               if clkResolver(localClk).isEmpty then
@@ -2596,7 +2636,7 @@ final class LtlSynthesisPass(
       if verifOps.nonEmpty then
         // Clock-independent leaf deduplication per (unconditional ValuePtr, layerPath)!
         val leafKeyByPtr = mutable.HashMap.empty[(Long, Vector[String]), Int]
-        val cloneCache   = mutable.HashMap.empty[Long, Value]
+        val cloneCache   = mutable.HashMap.empty[(Long, Long), Value]
         // Deduplicate touched MLIR operations strictly by native C++ `MlirOperation*` pointer address
         // (distinct FFM `MemorySegment` wrappers can point to the same underlying `mlir::Operation*`!)
         val touchedOps   = mutable.LinkedHashMap.empty[Long, Operation]
@@ -2665,10 +2705,14 @@ final class LtlSynthesisPass(
           }
 
         def nodeHasPreservedMetadata(nodeOp: Operation): Boolean =
+          import org.llvm.circt.scalalib.capi.dialect.hw.given_AttributeApi
           val sym      = nodeOp.getInherentAttributeByName("inner_sym")
           val hasSym   = !sym.isNull && {
-            val s = sym.toString
-            s.nonEmpty && s != "#hw<innerSym<>>" && s != "\"\""
+            if sym.isInnerSymAttr then
+              val sn = sym.innerSymAttrGetSymName
+              !sn.isNull && sn.isString && sn.stringAttrGetValue.nonEmpty
+            else if sym.isString then sym.stringAttrGetValue.nonEmpty
+            else true
           }
           val annos    = nodeOp.getInherentAttributeByName("annotations")
           val hasAnnos = !annos.isNull && FirrtlIrUtils.readArrayElements(annos).nonEmpty
@@ -2854,9 +2898,7 @@ final class LtlSynthesisPass(
               else
                 val clkBuf           = mutable.ArrayBuffer.empty[(String, FirrtlEventControl)]
                 val expr             = normalizeExpr(captureExpr(vop.getOperand(0), vop, lPath, ctx, clkBuf))
-                val (clkName, edge)  = clkBuf.headOption.getOrElse(
-                  throw new IllegalStateException(s"LtlSynthesisPass ($ctx): unclocked concurrent verification op")
-                )
+                val (clkName, edge)  = clkBuf.headOption.getOrElse(resolveImmediateSingleClock(modOp, expr, ctx))
                 val startGuardKeyOpt = registerWhenStartGuard(vop, lPath)
                 capturedProps += CapturedProp(
                   moduleName = mName,

@@ -84,16 +84,49 @@ trait ZaoziFirrtlPass:
         }
     )
 
-  /** Scoped helper that creates an MLIR `Pass` and ensures `pass.destroy()` is called if not transferred. */
+  /** Ownership-tracking handle for an MLIR `Pass` created inside [[withMlirPass]].
+    *
+    * Call [[transferOwnership]] (or [[addTo]]) to hand ownership to a `PassManager`; if ownership is never transferred
+    * (including on early exception), [[withMlirPass]] automatically destroys the pass on scope exit.
+    */
+  final class ScopedMlirPass private[ir] (private val rawPass: Pass):
+    private var transferred: Boolean = false
+
+    def pass: Pass =
+      require(!transferred, "ScopedMlirPass ownership has already been transferred to a PassManager")
+      rawPass
+
+    def transferOwnership(): Pass =
+      require(!transferred, "ScopedMlirPass ownership has already been transferred")
+      transferred = true
+      rawPass
+
+    def addTo(
+      pm:         org.llvm.mlir.scalalib.capi.pass.PassManager,
+      rootOpName: String = "builtin.module"
+    )(
+      using Arena,
+      Context
+    ): Unit =
+      val owned = transferOwnership()
+      if targetOpName == rootOpName || targetOpName.isEmpty then pm.addOwnedPass(owned)
+      else pm.getNestedUnder(targetOpName).addOwnedPass(owned)
+
+    private[ir] def destroyIfOwned(): Unit =
+      if !transferred then rawPass.destroy()
+
+  /** Scoped helper that creates an MLIR `Pass` and calls `pass.destroy()` ONLY if ownership was not transferred to a
+    * `PassManager` via [[ScopedMlirPass.transferOwnership]] / [[ScopedMlirPass.addTo]].
+    */
   final def withMlirPass[R](
-    f: Pass => R
+    f: ScopedMlirPass => R
   )(
     using Arena,
     Context
   ): R =
-    val pass = toMlirPass
-    try f(pass)
-    finally pass.destroy()
+    val handle = new ScopedMlirPass(toMlirPass)
+    try f(handle)
+    finally handle.destroyIfOwned()
 
   /** Appends this pass to `pm`, nesting automatically under [[targetOpName]] when `rootOpName` differs. */
   final def addToPassManager(
@@ -103,8 +136,7 @@ trait ZaoziFirrtlPass:
     using Arena,
     Context
   ): Unit =
-    if targetOpName == rootOpName || targetOpName.isEmpty then pm.addOwnedPass(toMlirPass)
-    else pm.getNestedUnder(targetOpName).addOwnedPass(toMlirPass)
+    withMlirPass(_.addTo(pm, rootOpName))
 
   /** Runs this pass standalone on `rootOp` (typically `builtin.module` or `firrtl.circuit`) with MLIR verifier enabled.
     */

@@ -113,12 +113,15 @@ final class SignalExtractPass(
     val graph   = InstanceGraph.build(circuit)
 
     // 1. Check for a Syntheke-placed slot module tagged with `fame.telemetry_slot` + matching `fame.clock_domain`
+    //    (skip `firrtl.instance_choice` ops which do not carry a single `moduleName` attribute)
     val existingSlotInst = graph.instancesIn(topOp).find { instOp =>
-      val cMod = instOp.getInherentAttributeByName("moduleName").flatSymbolRefAttrGetValue
-      graph.moduleByName.get(cMod).exists { modOp =>
-        val slotA = modOp.getDiscardableAttributeByName(FameOm.AttrTelemetrySlot)
-        val clkA  = modOp.getDiscardableAttributeByName(FameOm.AttrClockDomain)
-        !slotA.isNull && !clkA.isNull && clkA.isString && clkA.stringAttrGetValue == clockDomain
+      instOp.getName.str == "firrtl.instance" && {
+        val cMod = instOp.getInherentAttributeByName("moduleName").flatSymbolRefAttrGetValue
+        graph.moduleByName.get(cMod).exists { modOp =>
+          val slotA = modOp.getDiscardableAttributeByName(FameOm.AttrTelemetrySlot)
+          val clkA  = modOp.getDiscardableAttributeByName(FameOm.AttrClockDomain)
+          !slotA.isNull && !clkA.isNull && clkA.isString && clkA.stringAttrGetValue == clockDomain
+        }
       }
     }
 

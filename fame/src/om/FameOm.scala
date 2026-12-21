@@ -593,8 +593,81 @@ object FameOm:
       )
     }
 
-  /** Reads the current FAME OM snapshot persisted on `circuit` (prefers emitted `firrtl.class @FameMetadata` IR when
-    * discardable attributes were stripped, with `fame.om_json` fast path).
+  /** Validates every string field in `snapshot` for NUL (`\u0000`) bytes BEFORE any IR mutation occurs. */
+  private def validateSnapshotStrings(snapshot: FameOmSnapshot): Unit =
+    def check(s: String, field: String): Unit =
+      require(!s.contains('\u0000'), s"FameOm: string for '$field' contains an illegal NUL (\\u0000) byte")
+    check(snapshot.topName, "topName")
+    check(snapshot.dutName, "dutName")
+    snapshot.clockDomains.foreach(r => check(r.name, "clockDomains.name"))
+    snapshot.coercedResets.foreach { r =>
+      check(r.moduleName, "coercedResets.moduleName")
+      check(r.portPath, "coercedResets.portPath")
+      check(r.originalKind, "coercedResets.originalKind")
+    }
+    snapshot.bridges.foreach { r =>
+      check(r.name, "bridges.name")
+      check(r.protocolKind, "bridges.protocolKind")
+      check(r.direction, "bridges.direction")
+      check(r.clockDomain, "bridges.clockDomain")
+      check(r.paramsJson, "bridges.paramsJson")
+    }
+    snapshot.ltlMonitors.foreach { r =>
+      check(r.moduleName, "ltlMonitors.moduleName")
+      check(r.instancePath, "ltlMonitors.instancePath")
+      check(r.label, "ltlMonitors.label")
+      check(r.clockDomain, "ltlMonitors.clockDomain")
+      check(r.opSummary, "ltlMonitors.opSummary")
+      check(r.kind, "ltlMonitors.kind")
+    }
+    snapshot.events.foreach { r =>
+      check(r.kind, "events.kind")
+      check(r.moduleName, "events.moduleName")
+      check(r.instancePath, "events.instancePath")
+      check(r.label, "events.label")
+      check(r.message, "events.message")
+      check(r.clockDomain, "events.clockDomain")
+    }
+    snapshot.prints.foreach { r =>
+      check(r.moduleName, "prints.moduleName")
+      check(r.instancePath, "prints.instancePath")
+      check(r.name, "prints.name")
+      check(r.formatString, "prints.formatString")
+      check(r.argWidthsJson, "prints.argWidthsJson")
+      check(r.clockDomain, "prints.clockDomain")
+    }
+    snapshot.telemetrySlots.foreach { r =>
+      check(r.slotName, "telemetrySlots.slotName")
+      check(r.clockDomain, "telemetrySlots.clockDomain")
+      check(r.codecOption, "telemetrySlots.codecOption")
+    }
+    snapshot.channels.foreach { r =>
+      check(r.name, "channels.name")
+      check(r.direction, "channels.direction")
+      check(r.kind, "channels.kind")
+      check(r.clockDomain, "channels.clockDomain")
+      check(r.portsJson, "channels.portsJson")
+    }
+    snapshot.xdcs.foreach { r =>
+      check(r.clockDomain, "xdcs.clockDomain")
+      check(r.constraint, "xdcs.constraint")
+    }
+    snapshot.stateElements.foreach { r =>
+      check(r.kind, "stateElements.kind")
+      check(r.moduleName, "stateElements.moduleName")
+      check(r.instancePath, "stateElements.instancePath")
+      check(r.signalName, "stateElements.signalName")
+      check(r.clockDomain, "stateElements.clockDomain")
+    }
+    snapshot.memDrains.foreach { r =>
+      check(r.moduleName, "memDrains.moduleName")
+      check(r.instancePath, "memDrains.instancePath")
+      check(r.memName, "memDrains.memName")
+      check(r.clockDomain, "memDrains.clockDomain")
+    }
+
+  /** Reads the current FAME OM snapshot persisted on `circuit` (prefers native `firrtl.class @FameMetadata` IR as the
+    * source of truth, falling back to discardable `fame.om_json` only if `@FameMetadata` is absent).
     */
   def readFromCircuit(
     circuit: Operation
@@ -602,9 +675,10 @@ object FameOm:
     using Arena
   ): FameOmSnapshot =
     val attr = circuit.getDiscardableAttributeByName(AttrOmJson)
-    val base =
+    val base = readFromFirrtlClass(circuit).getOrElse {
       if !attr.isNull && attr.isString then read[FameOmSnapshot](attr.stringAttrGetValue)
-      else readFromFirrtlClass(circuit).getOrElse(FameOmSnapshot())
+      else FameOmSnapshot()
+    }
     val top  = FirrtlIrUtils.circuitName(circuit)
     val dutA = circuit.getDiscardableAttributeByName(AttrDutName)
     val dut  =
@@ -633,9 +707,12 @@ object FameOm:
     using Arena,
     Context
   ): Unit =
-    circuit.setDiscardableAttributeByName(AttrOmJson, safeStringAttr(write(snapshot), AttrOmJson))
-    if snapshot.dutName.nonEmpty then
-      circuit.setDiscardableAttributeByName(AttrDutName, safeStringAttr(snapshot.dutName, AttrDutName))
+    // Zero-mutation preflight: validate every string field for NUL bytes BEFORE mutating attributes or classes.
+    validateSnapshotStrings(snapshot)
+    val jsonAttr = safeStringAttr(write(snapshot), AttrOmJson)
+    val dutAttr  = if snapshot.dutName.nonEmpty then Some(safeStringAttr(snapshot.dutName, AttrDutName)) else None
+    circuit.setDiscardableAttributeByName(AttrOmJson, jsonAttr)
+    dutAttr.foreach(circuit.setDiscardableAttributeByName(AttrDutName, _))
     materializeFirrtlClasses(circuit, snapshot)
 
   private def propType(

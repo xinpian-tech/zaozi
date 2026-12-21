@@ -16,16 +16,18 @@ public:
     top_->hostClock = 0;
     top_->hostReset = 1;
     top_->clockChannel_sink_valid = 0;
-    top_->dram_sink_valid = 0;
-    top_->dram_sink_bits_dramRx_valid = 0;
-    top_->dram_sink_bits_dramRx_flit = 0;
-    top_->uart_sink_valid = 0;
-    top_->uart_sink_bits_uartRx_valid = 0;
-    top_->uart_sink_bits_uartRx_flit = 0;
+    top_->dramRx_sink_valid = 0;
+    top_->dramRx_sink_bits_valid = 0;
+    top_->dramRx_sink_bits_flit = 0;
+    top_->uartRx_sink_valid = 0;
+    top_->uartRx_sink_bits_valid = 0;
+    top_->uartRx_sink_bits_flit = 0;
     top_->reset_sink_valid = 1;
     top_->reset_sink_bits = 1;
-    top_->dram_source_ready = 1;
-    top_->uart_source_ready = 1;
+    top_->dramTx_source_ready = 1;
+    top_->dramTx_source_bits_ready = 1;
+    top_->uartTx_source_ready = 1;
+    top_->uartTx_source_bits_ready = 1;
     top_->telemetry_source_ready = 1;
     top_->telemetry_source_bits_ready = 1;
     top_->telemetry_source_bits_token = 1;
@@ -59,16 +61,18 @@ public:
     top_->reset_sink_valid = 1;
     top_->reset_sink_bits = in.target_reset ? 1 : 0;
 
-    top_->dram_sink_valid = 1;
-    top_->dram_sink_bits_dramRx_valid = in.dram_rx.valid ? 1 : 0;
-    top_->dram_sink_bits_dramRx_flit = in.dram_rx.flit;
+    top_->dramRx_sink_valid = 1;
+    top_->dramRx_sink_bits_valid = in.dram_rx.valid ? 1 : 0;
+    top_->dramRx_sink_bits_flit = in.dram_rx.flit;
 
-    top_->uart_sink_valid = 1;
-    top_->uart_sink_bits_uartRx_valid = in.uart_rx.valid ? 1 : 0;
-    top_->uart_sink_bits_uartRx_flit = in.uart_rx.flit;
+    top_->uartRx_sink_valid = 1;
+    top_->uartRx_sink_bits_valid = in.uart_rx.valid ? 1 : 0;
+    top_->uartRx_sink_bits_flit = in.uart_rx.flit;
 
-    top_->dram_source_ready = 1;
-    top_->uart_source_ready = 1;
+    top_->dramTx_source_ready = 1;
+    top_->dramTx_source_bits_ready = 1;
+    top_->uartTx_source_ready = 1;
+    top_->uartTx_source_bits_ready = 1;
     top_->telemetry_source_ready = 1;
     top_->telemetry_source_bits_ready = 1;
     top_->telemetry_source_bits_token = 1;
@@ -78,11 +82,11 @@ public:
     // Capture combinational/current-cycle target outputs BEFORE advancing hostClock edge
     StepOutputs out;
     out.target_cycle = target_cycles_;
-    if (top_->dram_source_valid && top_->dram_source_bits_dramTx_valid) {
-      out.dram_tx = FlitBeat{true, top_->dram_source_bits_dramTx_flit};
+    if (top_->dramTx_source_valid && top_->dramTx_source_bits_valid) {
+      out.dram_tx = FlitBeat{true, top_->dramTx_source_bits_flit};
     }
-    if (top_->uart_source_valid && top_->uart_source_bits_uartTx_valid) {
-      out.uart_tx = FlitBeat{true, top_->uart_source_bits_uartTx_flit};
+    if (top_->uartTx_source_valid && top_->uartTx_source_bits_valid) {
+      out.uart_tx = FlitBeat{true, top_->uartTx_source_bits_flit};
     }
     if (top_->telemetry_source_valid && top_->telemetry_source_bits_valid) {
       out.telemetry = FlitBeat{true, top_->telemetry_source_bits_flit};

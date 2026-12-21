@@ -37,7 +37,8 @@ class UartPLayers(p: UartP) extends LayerInterface(p):
   def layers = Seq(p.regMap.assertionLayer)
 class UartPProbe(p: UartP)  extends DVBundle[UartP, UartPLayers](p)
 class UartPIO(p: UartP)     extends HWBundle(p):
-  val clk    = Flipped(new ClockBundle)
+  val clock  = Flipped(Clock())
+  val reset  = Flipped(Reset())
   val in     = Flipped(new AxiPortBundle(p.shape))
   val serial = Aligned(new SerialBundle)
 
@@ -45,8 +46,8 @@ class UartPIO(p: UartP)     extends HWBundle(p):
 object UartGen extends Generator[UartP, UartPLayers, UartPIO, UartPProbe]:
   def architecture(p: UartP) =
     val io           = summon[Interface[UartPIO]]
-    given ClockScope = ClockScope.posedge(io.clk.clock)
-    given ResetScope = ResetScope.asyncActiveHigh(io.clk.reset)
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
 
     val divW   = math.max(1, 32 - Integer.numberOfLeadingZeros(p.divisor - 1))
     val reload = (p.divisor - 1).U(divW)
