@@ -536,4 +536,97 @@ object ZoomieAlignSpec extends TestSuite:
         assert(rOut(0) == fOut(0))
         rSt = rNext
         fSt = fNext
+
+    test(
+      "7. CirctVerilogImporter lowers Vivado funcsim CARRY8 with undriven NLW_*_UNCONNECTED and partially-driven nets"
+    ):
+      val funcsimVerilog =
+        """`timescale 1 ps / 1 ps
+          |module VivadoCarryUndrivenTop(
+          |  input clock,
+          |  input reset,
+          |  input a,
+          |  input b,
+          |  output [3:0] y
+          |);
+          |  wire [7:1] \NLW_carry0_DI_UNCONNECTED ;
+          |  wire [7:1] \NLW_carry0_S_UNCONNECTED ;
+          |  wire [7:1] \NLW_carry0_CO_UNCONNECTED ;
+          |  wire [7:1] \NLW_carry0_O_UNCONNECTED ;
+          |  wire carrySum0;
+          |  wire carryOut0;
+          |  wire [3:0] partialBus;
+          |  wire qReg;
+          |  wire vccConst;
+          |  wire gndConst;
+          |
+          |  VCC VCC (.P(vccConst));
+          |  GND GND (.G(gndConst));
+          |
+          |  CARRY8 carry0 (
+          |    .CI(gndConst),
+          |    .CI_TOP(gndConst),
+          |    .CO({\NLW_carry0_CO_UNCONNECTED [7:1], carryOut0}),
+          |    .DI({\NLW_carry0_DI_UNCONNECTED [7:1], a}),
+          |    .O({\NLW_carry0_O_UNCONNECTED [7:1], carrySum0}),
+          |    .S({\NLW_carry0_S_UNCONNECTED [7:1], b})
+          |  );
+          |
+          |  FDRE #(.INIT(1'b0)) q_reg (
+          |    .C(clock),
+          |    .CE(vccConst),
+          |    .D(carrySum0),
+          |    .Q(qReg),
+          |    .R(reset)
+          |  );
+          |
+          |  assign partialBus[0] = qReg;
+          |  assign partialBus[1] = carryOut0;
+          |  assign y = partialBus;
+          |endmodule
+          |`ifndef GLBL
+          |`define GLBL
+          |module glbl ();
+          |  tri1 p_up_tmp;
+          |  assign (weak1, strong0) p_up_tmp = 1'b1;
+          |endmodule
+          |`endif
+          |""".stripMargin
+
+      val fpgaTs = CirctVerilogImporter.importToTransitionSystem(
+        funcsimVerilog = funcsimVerilog,
+        topModuleOpt = Some("VivadoCarryUndrivenTop")
+      )
+      assert(fpgaTs.states.size == 1)
+      assert(fpgaTs.outputs.size == 4)
+
+      val simEval  = new BitSimEvaluator(fpgaTs)
+      val inIdxMap = fpgaTs.inputs.zipWithIndex.toMap
+      def mkIn(rst: Boolean, aVal: Boolean, bVal: Boolean): Array[Boolean] =
+        val arr = new Array[Boolean](fpgaTs.inputs.size)
+        inIdxMap.get("reset[0]").foreach(i => arr(i) = rst)
+        inIdxMap.get("a[0]").foreach(i => arr(i) = aVal)
+        inIdxMap.get("b[0]").foreach(i => arr(i) = bVal)
+        arr
+
+      val outIdxMap   = fpgaTs.outputs.zipWithIndex.map { case ((n, _), i) => n -> i }.toMap
+      // Cycle 0: a=1, b=0 -> carrySum0 = b ^ 0 = 0, carryOut0 = b ? 0 : a = 1; qReg starts at 0
+      val (st1, out0) = simEval.stepSingle(mkIn(rst = false, aVal = true, bVal = false), Array(false))
+      assert(!out0(outIdxMap("y[0]")))
+      assert(out0(outIdxMap("y[1]")))
+      assert(!out0(outIdxMap("y[2]")))
+      assert(!out0(outIdxMap("y[3]")))
+      assert(!st1(0))
+
+      // Cycle 1: a=1, b=1 -> carrySum0 = 1 ^ 0 = 1, carryOut0 = 1 ? 0 : 1 = 0 -> next qReg = 1
+      val (st2, out1) = simEval.stepSingle(mkIn(rst = false, aVal = true, bVal = true), st1)
+      assert(!out1(outIdxMap("y[0]")))
+      assert(!out1(outIdxMap("y[1]")))
+      assert(st2(0))
+
+      // Cycle 2: qReg is now 1 -> y[0] == 1, undriven partialBus[3:2] == 0
+      val (_, out2) = simEval.stepSingle(mkIn(rst = false, aVal = false, bVal = false), st2)
+      assert(out2(outIdxMap("y[0]")))
+      assert(!out2(outIdxMap("y[2]")))
+      assert(!out2(outIdxMap("y[3]")))
 end ZoomieAlignSpec
