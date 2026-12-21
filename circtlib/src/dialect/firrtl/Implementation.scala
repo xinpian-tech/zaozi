@@ -1582,6 +1582,54 @@ given LTLImplicationIntrinsicApi with
     ): Value = ref.operation.getResult(0)
 end given
 
+given LTLImpliesIntrinsicApi with
+  def op(
+    lhs:      Value,
+    rhs:      Value,
+    location: Location
+  )(
+    using Arena,
+    Context
+  ): LTLImpliesIntrinsic =
+    LTLImpliesIntrinsic(
+      summon[OperationApi].operationCreate(
+        name = "firrtl.int.ltl.implies",
+        location = location,
+        operands = Seq(lhs, rhs),
+        resultsTypes = Some(Seq(1.getUInt))
+      )
+    )
+  extension (ref: LTLImpliesIntrinsic)
+    def operation: Operation = ref._operation
+    def result(
+      using Arena
+    ): Value = ref.operation.getResult(0)
+end given
+
+given LTLIffIntrinsicApi with
+  def op(
+    lhs:      Value,
+    rhs:      Value,
+    location: Location
+  )(
+    using Arena,
+    Context
+  ): LTLIffIntrinsic =
+    LTLIffIntrinsic(
+      summon[OperationApi].operationCreate(
+        name = "firrtl.int.ltl.iff",
+        location = location,
+        operands = Seq(lhs, rhs),
+        resultsTypes = Some(Seq(1.getUInt))
+      )
+    )
+  extension (ref: LTLIffIntrinsic)
+    def operation: Operation = ref._operation
+    def result(
+      using Arena
+    ): Value = ref.operation.getResult(0)
+end given
+
 given LTLIntersectIntrinsicApi with
   def op(
     inputs:   Seq[Value],

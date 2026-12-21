@@ -9,6 +9,7 @@ import me.jiuyang.zaozi.valuetpe.*
 
 import org.llvm.circt.scalalib.capi.dialect.firrtl.FirrtlEventControl
 import org.llvm.circt.scalalib.dialect.firrtl.operation.{
+  given_AndPrimApi,
   given_LTLAndIntrinsicApi,
   given_LTLClockedAtomIntrinsicApi,
   given_LTLClockedDelayIntrinsicApi,
@@ -18,13 +19,17 @@ import org.llvm.circt.scalalib.dialect.firrtl.operation.{
   given_LTLClockedRepeatIntrinsicApi,
   given_LTLClockedUntilIntrinsicApi,
   given_LTLConcatIntrinsicApi,
+  given_LTLIffIntrinsicApi,
   given_LTLImplicationIntrinsicApi,
+  given_LTLImpliesIntrinsicApi,
   given_LTLIntersectIntrinsicApi,
   given_LTLNotIntrinsicApi,
   given_LTLOrIntrinsicApi,
+  given_OrPrimApi,
   given_VerifAssertApi,
   given_VerifAssumeApi,
   given_VerifCoverApi,
+  AndPrimApi,
   LTLAndIntrinsicApi as AndApi,
   LTLClockedAtomIntrinsicApi as ClockedAtomApi,
   LTLClockedDelayIntrinsicApi as ClockedDelayApi,
@@ -34,14 +39,18 @@ import org.llvm.circt.scalalib.dialect.firrtl.operation.{
   LTLClockedRepeatIntrinsicApi as ClockedRepeatApi,
   LTLClockedUntilIntrinsicApi as ClockedUntilApi,
   LTLConcatIntrinsicApi as ConcatApi,
+  LTLIffIntrinsicApi as IffApi,
   LTLImplicationIntrinsicApi as ImplicationApi,
+  LTLImpliesIntrinsicApi as ImpliesApi,
   LTLIntersectIntrinsicApi as IntersectApi,
   LTLNotIntrinsicApi as NotApi,
   LTLOrIntrinsicApi as OrApi,
+  OrPrimApi,
   VerifAssertApi as AssertApi,
   VerifAssumeApi as AssumeApi,
   VerifCoverApi as CoverApi
 }
+import org.llvm.mlir.MlirValue
 import org.llvm.mlir.scalalib.capi.ir.{
   given_AttributeApi,
   given_BlockApi,
@@ -54,6 +63,7 @@ import org.llvm.mlir.scalalib.capi.ir.{
   given_ValueApi,
   Block,
   Context,
+  Location,
   Operation,
   Value
 }
@@ -63,6 +73,152 @@ import java.lang.foreign.Arena
 export given_SVAApi.{always, eventually, negedge, posedge, Assert, Assume, Cover}
 
 given SVAApi with
+  private def canonicalClockKey(
+    v: Value
+  )(
+    using Arena
+  ): (Long, Vector[Long]) =
+    val path = scala.collection.mutable.ArrayBuffer.empty[Long]
+    var cur  = v
+    var stop = false
+    while !stop && !cur.isNull && cur.isOpResult do
+      val op = cur.opResultGetOwner
+      op.getName.str match
+        case "firrtl.node" if op.getNumOperands >= 1     =>
+          cur = op.getOperand(0)
+        case "firrtl.subfield" if op.getNumOperands >= 1 =>
+          val fa = op.getInherentAttributeByName("fieldIndex")
+          if !fa.isNull && fa.isInteger then
+            path += -1L
+            path += fa.integerAttrGetValueInt
+            cur = op.getOperand(0)
+          else stop = true
+        case "firrtl.subindex" if op.getNumOperands >= 1 =>
+          val ia = op.getInherentAttributeByName("index")
+          if !ia.isNull && ia.isInteger then
+            path += -2L
+            path += ia.integerAttrGetValueInt
+            cur = op.getOperand(0)
+          else stop = true
+        case _                                           =>
+          stop = true
+    (if cur.isNull then 0L else MlirValue.ptr(cur.segment).address, path.reverse.toVector)
+
+  private def sameClockValue(
+    c1: Value,
+    c2: Value
+  )(
+    using Arena
+  ): Boolean =
+    !c1.isNull && !c2.isNull && canonicalClockKey(c1) == canonicalClockKey(c2)
+
+  private def readLtlOpEdge(
+    op: Operation
+  )(
+    using Arena
+  ): Option[FirrtlEventControl] =
+    val a = op.getInherentAttributeByName("edge")
+    if a.isNull || !a.isInteger then Some(FirrtlEventControl.AtPosEdge)
+    else
+      a.integerAttrGetValueInt match
+        case 0L => Some(FirrtlEventControl.AtPosEdge)
+        case 1L => Some(FirrtlEventControl.AtNegEdge)
+        case _  => None
+
+  private def hasReachableLtlOp(
+    v:    Value,
+    seen: scala.collection.mutable.HashSet[Long] = scala.collection.mutable.HashSet.empty
+  )(
+    using Arena
+  ): Boolean =
+    if v.isNull || !v.isOpResult then false
+    else
+      val ptr = MlirValue.ptr(v.segment).address
+      if !seen.add(ptr) then false
+      else
+        val op   = v.opResultGetOwner
+        val name = op.getName.str
+        if name.startsWith("firrtl.int.ltl.") then true
+        else if name == "firrtl.reg" || name == "firrtl.regreset" || name == "firrtl.wire" || name == "firrtl.instance"
+        then false
+        else (0 until op.getNumOperands.toInt).exists(i => hasReachableLtlOp(op.getOperand(i.toLong), seen))
+
+  /** Read-only check verifying that `v` is a 0-cycle Boolean expression on `clock` (IEEE 1800-2017 §16.9.2), rejecting
+    * multi-cycle sequences, chained repetitions, property operators, and mismatched clocks or edges without emitting
+    * any IR operations.
+    */
+  private def canMaterializeOccurrenceBool(
+    v:     Value,
+    clock: ClockEvent
+  )(
+    using Arena
+  ): Boolean =
+    if v.isNull then false
+    else if !v.isOpResult then true
+    else
+      val op = v.opResultGetOwner
+      op.getName.str match
+        case "firrtl.int.ltl.clocked_atom"                                           =>
+          op.getNumOperands >= 2 &&
+          readLtlOpEdge(op).contains(clock.edge) &&
+          sameClockValue(op.getOperand(1), clock.clock.refer) &&
+          canMaterializeOccurrenceBool(op.getOperand(0), clock)
+        case "firrtl.int.ltl.and" | "firrtl.int.ltl.intersect" | "firrtl.int.ltl.or" =>
+          val n = op.getNumOperands.toInt
+          n >= 1 && (0 until n).forall(i => canMaterializeOccurrenceBool(op.getOperand(i.toLong), clock))
+        case n if n.startsWith("firrtl.int.ltl.")                                    => false
+        case "firrtl.node" if op.getNumOperands >= 1                                 =>
+          canMaterializeOccurrenceBool(op.getOperand(0), clock)
+        case _                                                                       =>
+          !hasReachableLtlOp(v)
+
+  /** Materializes a verified common-clock 0-cycle Boolean sequence operand as a hardware `UInt<1>` value before
+    * building `clocked_goto_repeat` / `clocked_non_consecutive_repeat` so CIRCT exports IEEE 1800-2017 §16.9.2 Boolean
+    * operands (`a & b[->1]`, `a | b[=1:2]`) rather than sequence operators (`(a and b)[->1]`, Xcelium `RPTBOL`).
+    */
+  private def materializeOccurrenceBoolU1(
+    v:      Value,
+    clock:  ClockEvent,
+    loc:    Location,
+    opKind: String
+  )(
+    using Arena,
+    Context,
+    Block
+  ): Value =
+    require(
+      canMaterializeOccurrenceBool(v, clock),
+      s"IEEE 1800-2017 §16.9.2: $opKind requires a common-clock single-tick Boolean operand matching (${clock.edge}), not a sequence/chained-repetition or cross-clock/edge operand"
+    )
+    def go(cur: Value): Value =
+      if !cur.isOpResult then cur
+      else
+        val op = cur.opResultGetOwner
+        op.getName.str match
+          case "firrtl.int.ltl.clocked_atom"                     =>
+            go(op.getOperand(0))
+          case "firrtl.int.ltl.and" | "firrtl.int.ltl.intersect" =>
+            (0 until op.getNumOperands.toInt)
+              .map(i => go(op.getOperand(i.toLong)))
+              .reduceLeft { (a, b) =>
+                val p = summon[AndPrimApi].op(a, b, loc)
+                p.operation.appendToBlock()
+                p.result
+              }
+          case "firrtl.int.ltl.or"                               =>
+            (0 until op.getNumOperands.toInt)
+              .map(i => go(op.getOperand(i.toLong)))
+              .reduceLeft { (a, b) =>
+                val p = summon[OrPrimApi].op(a, b, loc)
+                p.operation.appendToBlock()
+                p.result
+              }
+          case "firrtl.node" if hasReachableLtlOp(cur)           =>
+            go(op.getOperand(0))
+          case _                                                 =>
+            cur
+    go(v)
+
   def posedge(clock: Referable[Clock]): ClockEvent =
     ClockEvent(FirrtlEventControl.AtPosEdge, clock)
   def negedge(clock: Referable[Clock]): ClockEvent =
@@ -381,9 +537,7 @@ given SVAApi with
         case value: Immediate => value.refer
         case value: Sequence  => value.refer
         case value: Property  => value.refer
-      val notRef    = summon[NotApi].op(ref.refer, locate)
-      notRef.operation.appendToBlock()
-      val op        = summon[OrApi].op(Seq(notRef.result, thatValue), locate)
+      val op        = summon[ImpliesApi].op(ref.refer, thatValue, locate)
       op.operation.appendToBlock()
       new Property:
         private[zaozi] val _refer: Value = op.operation.getResult(0)
@@ -403,13 +557,7 @@ given SVAApi with
         case value: Immediate => value.refer
         case value: Sequence  => value.refer
         case value: Property  => value.refer
-      val or        = summon[OrApi].op(Seq(ref.refer, thatValue), locate)
-      or.operation.appendToBlock()
-      val notOr     = summon[NotApi].op(or.result, locate)
-      notOr.operation.appendToBlock()
-      val and       = summon[AndApi].op(Seq(ref.refer, thatValue), locate)
-      and.operation.appendToBlock()
-      val op        = summon[OrApi].op(Seq(notOr.result, and.result), locate)
+      val op        = summon[IffApi].op(ref.refer, thatValue, locate)
       op.operation.appendToBlock()
       new Property:
         private[zaozi] val _refer: Value = op.operation.getResult(0)
@@ -633,13 +781,15 @@ given SVAApi with
     ): Sequence =
       require(min >= 0, s"min ($min) must be greater than or equal to 0 in goto repeat")
       require(max >= min, s"max ($max) must be greater than or equal to min ($min) in goto repeat")
-      val op = summon[ClockedGoToRepeatApi].op(
-        ref.refer,
+      val loc   = locate
+      val inner = materializeOccurrenceBoolU1(ref.refer, clock, loc, "goto repeat")
+      val op    = summon[ClockedGoToRepeatApi].op(
+        inner,
         clock.edge,
         clock.clock.refer,
         min.toLong,
         (max - min).toLong,
-        locate
+        loc
       )
       op.operation.appendToBlock()
       new Sequence:
@@ -661,13 +811,15 @@ given SVAApi with
     ): Sequence =
       require(min >= 0, s"min ($min) must be greater than or equal to 0 in non-consecutive repeat")
       require(max >= min, s"max ($max) must be greater than or equal to min ($min) in non-consecutive repeat")
-      val op = summon[ClockedNonConsecutiveRepeatApi].op(
-        ref.refer,
+      val loc   = locate
+      val inner = materializeOccurrenceBoolU1(ref.refer, clock, loc, "non-consecutive repeat")
+      val op    = summon[ClockedNonConsecutiveRepeatApi].op(
+        inner,
         clock.edge,
         clock.clock.refer,
         min.toLong,
         (max - min).toLong,
-        locate
+        loc
       )
       op.operation.appendToBlock()
       new Sequence:
@@ -928,9 +1080,7 @@ given SVAApi with
         case value: Immediate => value.refer
         case value: Sequence  => value.refer
         case value: Property  => value.refer
-      val notRef    = summon[NotApi].op(ref.refer, locate)
-      notRef.operation.appendToBlock()
-      val op        = summon[OrApi].op(Seq(notRef.result, thatValue), locate)
+      val op        = summon[ImpliesApi].op(ref.refer, thatValue, locate)
       op.operation.appendToBlock()
       new Property:
         private[zaozi] val _refer: Value = op.operation.getResult(0)
@@ -950,13 +1100,7 @@ given SVAApi with
         case value: Immediate => value.refer
         case value: Sequence  => value.refer
         case value: Property  => value.refer
-      val or        = summon[OrApi].op(Seq(ref.refer, thatValue), locate)
-      or.operation.appendToBlock()
-      val notOr     = summon[NotApi].op(or.result, locate)
-      notOr.operation.appendToBlock()
-      val and       = summon[AndApi].op(Seq(ref.refer, thatValue), locate)
-      and.operation.appendToBlock()
-      val op        = summon[OrApi].op(Seq(notOr.result, and.result), locate)
+      val op        = summon[IffApi].op(ref.refer, thatValue, locate)
       op.operation.appendToBlock()
       new Property:
         private[zaozi] val _refer: Value = op.operation.getResult(0)
@@ -1099,9 +1243,7 @@ given SVAApi with
         case value: Immediate => value.refer
         case value: Sequence  => value.refer
         case value: Property  => value.refer
-      val notRef    = summon[NotApi].op(ref.refer, locate)
-      notRef.operation.appendToBlock()
-      val op        = summon[OrApi].op(Seq(notRef.result, thatValue), locate)
+      val op        = summon[ImpliesApi].op(ref.refer, thatValue, locate)
       op.operation.appendToBlock()
       new Property:
         private[zaozi] val _refer: Value = op.operation.getResult(0)
@@ -1121,13 +1263,7 @@ given SVAApi with
         case value: Immediate => value.refer
         case value: Sequence  => value.refer
         case value: Property  => value.refer
-      val or        = summon[OrApi].op(Seq(ref.refer, thatValue), locate)
-      or.operation.appendToBlock()
-      val notOr     = summon[NotApi].op(or.result, locate)
-      notOr.operation.appendToBlock()
-      val and       = summon[AndApi].op(Seq(ref.refer, thatValue), locate)
-      and.operation.appendToBlock()
-      val op        = summon[OrApi].op(Seq(notOr.result, and.result), locate)
+      val op        = summon[IffApi].op(ref.refer, thatValue, locate)
       op.operation.appendToBlock()
       new Property:
         private[zaozi] val _refer: Value = op.operation.getResult(0)
