@@ -5647,14 +5647,14 @@
       }
     },
     "org/scala-lang/scala3-library_3": {
-      "narHash": "sha256-mRzn4sPoxPVJAVFRU+enUyZKFaZ0Zy+Lv3EKrF7G6jA=",
+      "narHash": "sha256-51+GLiPE8OBEMhmDpCl+Und31pNFsiAU4iRu4EqKhaA=",
       "runs": [
         "104bb53c6cb5",
         "7044fbf8e835"
       ],
       "files": {
-        "maven-metadata.xml": "sha256-y3mzuZKRq3HG0sfyPi6MrGZJDyo4mkfvFI6pcXqXB8I=",
-        "maven-metadata.xml.sha1": "sha256-b1TGH/BRIITzNBszcTJvUXeni/8/pTR1UWMMeX4G/f0="
+        "maven-metadata.xml": "sha256-4pX8gR9ZiA+g4CmH3MtT23ACB2DUgpbzzuVN2WkHjPY=",
+        "maven-metadata.xml.sha1": "sha256-C/dsiPopjCXSsusy7d7EkSp604T/0Jvkj0/8Rlih254="
       }
     },
     "org/scala-lang/scala3-library_3/3.3.1": {
