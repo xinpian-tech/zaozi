@@ -315,7 +315,7 @@ object CirctVerilogImporter:
       os.write.over(netFile, funcsimVerilog)
 
       val bin     = circtVerilogPath.filter(_.nonEmpty).getOrElse("circt-verilog")
-      val cmdArgs = mutable.ArrayBuffer(bin, "--ir-hw", "--timescale=1ps/1ps")
+      val cmdArgs = mutable.ArrayBuffer(bin, "--ir-hw", "--timescale=1ps/1ps", "-DGLBL")
       topModuleOpt.filter(_.nonEmpty).foreach { topMod =>
         cmdArgs += "--top"
         cmdArgs += topMod

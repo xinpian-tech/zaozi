@@ -434,8 +434,7 @@ class XdmaSimIf(SimIf):
             off += n
         self._wait_dma_idle(0x0F)
 
-    def _dma_c2h_bytes(self, mode: int, count: int, n_beats: int) -> bytes:
-        n_bytes = n_beats * self.dma_beat_bytes
+    def _dma_c2h_bytes(self, mode: int, count: int, n_bytes: int) -> bytes:
         self.write32(REG_DMA_C2H_CMD, ((count & 0xFFFFFF) << 8) | (mode & 0xF))
         chunks: List[bytes] = []
         rem = n_bytes
@@ -457,8 +456,7 @@ class XdmaSimIf(SimIf):
     def _dma_c2h_u64(self, mode: int, count: int) -> List[int]:
         if count <= 0:
             return []
-        beats = (count + self.u64_per_beat - 1) // self.u64_per_beat
-        raw = self._dma_c2h_bytes(mode, count, beats)
+        raw = self._dma_c2h_bytes(mode, count, count * 8)
         return list(struct.unpack_from(f"<{count}Q", raw, 0))
 
     def _dma_h2c_u32_bitswapped(self, mode: int, words: List[int]) -> None:
@@ -471,8 +469,7 @@ class XdmaSimIf(SimIf):
     def _dma_c2h_u32(self, mode: int, count: int) -> List[int]:
         if count <= 0:
             return []
-        beats = (count + self.u32_per_beat - 1) // self.u32_per_beat
-        raw = self._dma_c2h_bytes(mode, count, beats)
+        raw = self._dma_c2h_bytes(mode, count, count * 4)
         return list(struct.unpack_from(f"<{count}I", raw, 0))
 
     def poll_status_and_pop_dram(self) -> Tuple[int, Optional[int]]:
